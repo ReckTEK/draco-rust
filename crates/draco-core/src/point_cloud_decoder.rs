@@ -966,7 +966,7 @@ impl PointCloudDecoder {
             // go of first, and their results, if any, thrown away.
             std::thread::scope(|scope| {
                 let workers: Vec<_> = (0..threads.min(att_ids.len()))
-                    .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                    .map_while(|_| parallel::spawn_scoped(scope, work))
                     .collect();
 
                 let walked = self.walk_streams(

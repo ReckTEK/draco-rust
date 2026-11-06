@@ -58,7 +58,9 @@ pub(crate) const PASS_MIN_VALUES: usize = MAX_THREADS * PIECE;
 /// each other's caches apart. A caller who wants fewer threads than the
 /// machine has still gets exactly what it asked for.
 pub(crate) fn resolve(requested: i32) -> usize {
-    if cfg!(target_arch = "wasm32") {
+    // ReckTEK patch: without the `threads` feature this crate starts no thread,
+    // whatever a caller asks for.
+    if cfg!(target_arch = "wasm32") || !cfg!(feature = "threads") {
         return 1;
     }
     if requested > 0 {
@@ -73,11 +75,7 @@ pub(crate) fn resolve(requested: i32) -> usize {
 pub(crate) fn run_workers<T: Send>(threads: usize, worker: impl Fn() -> T + Sync) -> Vec<T> {
     std::thread::scope(|scope| {
         let spawned: Vec<_> = (1..threads)
-            .map_while(|_| {
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, &worker)
-                    .ok()
-            })
+            .map_while(|_| spawn_scoped(scope, &worker))
             .collect();
         let mut results = vec![worker()];
         results.extend(spawned.into_iter().map(|thread| {
@@ -87,6 +85,26 @@ pub(crate) fn run_workers<T: Send>(threads: usize, worker: impl Fn() -> T + Sync
         }));
         results
     })
+}
+
+/// The one place this crate starts a thread. ReckTEK patch: without the
+/// `threads` feature it starts none and returns `None`, which every caller
+/// already treats as "the system would not start one".
+#[cfg(feature = "threads")]
+pub(crate) fn spawn_scoped<'scope, 'env, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> Option<std::thread::ScopedJoinHandle<'scope, T>> {
+    std::thread::Builder::new().spawn_scoped(scope, work).ok()
+}
+
+/// The `threads` feature is off: no thread is ever started.
+#[cfg(not(feature = "threads"))]
+pub(crate) fn spawn_scoped<'scope, 'env, T: Send + 'scope>(
+    _scope: &'scope std::thread::Scope<'scope, 'env>,
+    _work: impl FnOnce() -> T + Send + 'scope,
+) -> Option<std::thread::ScopedJoinHandle<'scope, T>> {
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]

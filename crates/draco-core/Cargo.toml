@@ -39,6 +39,7 @@ unsafe_code = "forbid"
 
 [features]
 default = [
+    "threads",
     "encoder",
     "decoder",
     "point_cloud_decode",
@@ -54,6 +55,10 @@ edgebreaker_valence_encode = ["encoder"]
 edgebreaker_valence_decode = ["decoder"]
 legacy_bitstream_encode = ["encoder"]
 legacy_bitstream_decode = ["decoder"]
+# ReckTEK patch: without this feature the crate starts no thread, whatever
+# `set_threads` is given. It is off in `default`; upstream's behaviour is
+# `features = ["threads"]`.
+threads = []
 count_table_loads = []
 debug_logs = []
 force_sequential_seeds = []

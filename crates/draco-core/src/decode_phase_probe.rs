@@ -36,7 +36,11 @@ static NANOS: [AtomicU64; 5] = [
 
 pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("DECODE_PHASES").is_ok_and(|v| v == "1"))
+    // ReckTEK patch: the environment is read only in a `debug_logs` build, so a
+    // library build never reads it and never takes a clock reading.
+    *ENABLED.get_or_init(|| {
+        cfg!(feature = "debug_logs") && std::env::var("DECODE_PHASES").is_ok_and(|v| v == "1")
+    })
 }
 
 /// Times one phase for the duration of its scope. `start` returns `None` when
