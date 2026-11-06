@@ -11,7 +11,9 @@ use std::str;
 pub const METADATA_FLAG_MASK: u16 = 0x8000;
 
 #[cfg(feature = "decoder")]
-const MAX_METADATA_NESTING_DEPTH: usize = 1000;
+// ReckTEK patch: 64, not 1000. Decoding metadata recurses once per level of nesting, the nesting is the stream's to choose, and
+// glTF streams carry none; 64 keeps the stack use of a hostile stream small on the smallest thread stacks (wasm, 1 MiB).
+const MAX_METADATA_NESTING_DEPTH: usize = 64;
 const MAX_METADATA_NAME_LEN: usize = u8::MAX as usize;
 
 /// Raw Draco metadata map.
