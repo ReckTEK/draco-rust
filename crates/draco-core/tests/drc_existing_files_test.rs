@@ -498,6 +498,7 @@ fn fnv1a64(bytes: impl IntoIterator<Item = u8>) -> u64 {
 /// face indices as little-endian u32, and the vertex records (position then
 /// normal, f32 each) in point order. `test_nm_quant.0.9.0` also carries
 /// octahedral normals (transform id 2), so its digest pins their conversion.
+/// C++ Draco 1.5.9 produces the same index and vertex digests for all five.
 ///
 /// To re-derive a pin: `draco_decoder -i testdata/<stream> -o out.ply`, then
 /// FNV-1a 64 over the bytes after `end_header`: for the index, each face's
@@ -542,6 +543,42 @@ fn legacy_non_manifold_streams_number_points_as_upstream() {
             record.into_iter().flat_map(f32::to_le_bytes)
         });
         assert_eq!(fnv1a64(vertices), vertex_digest, "{fixture}: vertices");
+    }
+}
+
+/// Transform 2 in bitstream 2.2, whose transform data omits `center_value`.
+/// The Draco 1.5.9 encoder does not select it, so each stream is one that
+/// encoder wrote with transform 3, rewritten to transform 2;
+/// `testdata/octahedral_transform_2/README.md` says how. Every point's normal
+/// must match, bit for bit and in point order, what the unmodified 1.5.9
+/// decoder produces from the rewritten stream.
+#[test]
+fn version_22_transform_2_normals_match_draco_1_5_9() {
+    let dir = repo_testdata_dir().join("octahedral_transform_2");
+    for (stem, method) in [
+        ("icosphere.sequential.transform_2", 0),
+        ("icosphere.edgebreaker.transform_2", 1),
+    ] {
+        let bytes = read_file_bytes(&dir.join(format!("{stem}.drc")));
+        let (major, minor, geometry_type, encoding) = parse_header(&bytes);
+        assert_eq!((major, minor), (2, 2), "{stem}");
+        assert_eq!(geometry_type, EncodedGeometryType::TriangularMesh, "{stem}");
+        assert_eq!(encoding, method, "{stem}: connectivity method");
+
+        let mut mesh = Mesh::new();
+        MeshDecoder::new()
+            .decode(&mut DecoderBuffer::new(&bytes), &mut mesh)
+            .unwrap_or_else(|err| panic!("{stem}: {err:?}"));
+        let normal = mesh
+            .named_attribute(GeometryAttributeType::Normal)
+            .expect("normal attribute");
+        let actual = (0..mesh.num_points() as u32)
+            .flat_map(|p| read_f32_tuple(normal, PointIndex(p), 3))
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let golden = read_file_bytes(&dir.join(format!("{stem}.normals_golden.bin")));
+        assert_eq!(actual.len(), golden.len(), "{stem}: point count");
+        assert!(actual == golden, "{stem}: normals differ from Draco 1.5.9");
     }
 }
 

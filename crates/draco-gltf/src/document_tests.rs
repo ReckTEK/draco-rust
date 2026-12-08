@@ -112,9 +112,142 @@ fn document_serializes_after_mutation() {
 }
 
 #[test]
-fn draft_profile_accepts_files_shapes_and_nonsequential_semantics() {
-    let document = Document::from_json_bytes(br#"{"asset":{"version":"2.1"},"files":[{"uri":"child.gltf","mimeType":"model/gltf+json"}],"shapes":[{"type":"box","box":{"size":[2,3,4]}}],"accessors":[{"componentType":5126,"count":0,"type":"VEC3","min":[0,0,0],"max":[0,0,0]},{"componentType":5126,"count":0,"type":"VEC2"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_4":1}}]}]}"#).unwrap();
+fn draft_profile_accepts_files_shapes_and_core_attributes() {
+    let document = Document::from_json_bytes(br#"{"asset":{"version":"2.1"},"files":[{"uri":"child.gltf","mimeType":"model/gltf+json"}],"shapes":[{"type":"box","box":{"size":[2,3,4]}}],"accessors":[{"componentType":5126,"count":0,"type":"VEC3","min":[0,0,0],"max":[0,0,0]},{"componentType":5126,"count":0,"type":"VEC2"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1}}]}]}"#).unwrap();
     document.validate(ValidationProfile::Gltf21Draft).unwrap();
+}
+
+#[test]
+fn profiles_validate_asset_versions_and_minimum_versions() {
+    for (version, minimum, valid) in [
+        ("2.1", None, true),
+        ("2.1", Some("2.1"), true),
+        ("2.10", Some("2.1"), true),
+        ("2.1", Some("2.2"), false),
+        ("2.0", Some("2.1"), false),
+        ("2.1", Some("2.01"), false),
+        ("2.1", Some("2.1.0"), false),
+        ("2.01", None, false),
+        ("2.1.0", None, false),
+        ("2.1suffix", None, false),
+        ("3.0", None, false),
+    ] {
+        let minimum = minimum.map_or(String::new(), |value| format!(r#","minVersion":"{value}""#));
+        let json = format!(r#"{{"asset":{{"version":"{version}"{minimum}}}}}"#);
+        let document = Document::from_json_bytes(json.as_bytes()).unwrap();
+        assert_eq!(
+            document.validate(ValidationProfile::Gltf21Draft).is_ok(),
+            valid,
+            "{json}"
+        );
+    }
+    let document =
+        Document::from_json_bytes(br#"{"asset":{"version":"2.0","minVersion":"2.1"}}"#).unwrap();
+    assert!(document.validate(ValidationProfile::Gltf20).is_err());
+}
+
+#[cfg(feature = "strict-validation")]
+#[test]
+fn snapshot_validates_indexed_semantics_and_mesh_shapes() {
+    let source = r#"{"asset":{"version":"2.1"},"accessors":[{"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[0,0,0]},{"componentType":5126,"count":3,"type":"VEC2"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":1}}]}],"shapes":[{"type":"mesh","mesh":{"mesh":0}},{"type":"convexMesh","convexMesh":{"mesh":0}}]}"#;
+    let document = Document::from_json_bytes(source.as_bytes()).unwrap();
+    document.validate(ValidationProfile::Gltf21Draft).unwrap();
+    for json in [
+        source.replace(r#","TEXCOORD_0":1"#, ""),
+        source.replace("TEXCOORD_1", "TEXCOORD_01"),
+        source.replace("TEXCOORD_1", "TEXCOORD_1000000000"),
+        source.replace(r#""mesh":{"mesh":0}"#, r#""mesh":{"mesh":1}"#),
+        source.replace(r#","convexMesh":{"mesh":0}"#, ""),
+        source.replace(
+            r#""primitives":[{"attributes""#,
+            r#""primitives":[{},{"attributes""#,
+        ),
+        source.replace(
+            r#""attributes":{"POSITION":0"#,
+            r#""mode":1,"attributes":{"POSITION":0"#,
+        ),
+        source.replace(r#""attributes":{"POSITION":0,"#, r#""attributes":{"#),
+        source.replace(
+            r#""convexMesh":{"mesh":0}"#,
+            r#""convexMesh":{"mesh":0},"sphere":{}"#,
+        ),
+    ] {
+        let document = Document::from_json_bytes(json.as_bytes()).unwrap();
+        assert!(
+            document.validate(ValidationProfile::Gltf21Draft).is_err(),
+            "{json}"
+        );
+    }
+    let invalid = Document::from_json_bytes(br#"{"asset":{"version":"2.1"},"files":[{"uri":"a.png","mimeType":"image/png"}],"externalAssets":[{"file":0}]}"#).unwrap();
+    assert!(invalid.validate(ValidationProfile::Gltf21Draft).is_err());
+}
+
+#[cfg(feature = "strict-validation")]
+#[test]
+fn attribute_declarations_use_distinct_vertex_and_morph_tables() {
+    for profile in [ValidationProfile::Gltf20, ValidationProfile::Gltf21Draft] {
+        for (semantic, kind, component, normalized, morph, quantized, valid) in [
+            ("NORMAL", "VEC3", 5120, true, false, true, true),
+            ("NORMAL", "VEC3", 5122, true, false, true, true),
+            ("NORMAL", "VEC3", 5120, false, false, true, false),
+            ("NORMAL", "VEC3", 5121, true, false, true, false),
+            ("POSITION", "VEC3", 5123, false, false, true, true),
+            ("TEXCOORD_0", "VEC2", 5122, false, false, true, true),
+            ("COLOR_0", "VEC4", 5120, true, false, true, false),
+            ("TANGENT", "VEC3", 5120, true, true, true, true),
+            ("TANGENT", "VEC4", 5120, true, true, true, false),
+            ("POSITION", "VEC3", 5123, true, true, true, false),
+            ("POSITION", "VEC3", 5122, false, true, true, true),
+            ("TEXCOORD_0", "VEC2", 5120, false, true, true, true),
+            ("COLOR_0", "VEC4", 5120, true, true, false, true),
+            ("NORMAL", "VEC3", 5120, true, false, false, false),
+        ] {
+            let version = if profile == ValidationProfile::Gltf20 {
+                "2.0"
+            } else {
+                "2.1"
+            };
+            let extension = if quantized {
+                r#","extensionsUsed":["KHR_mesh_quantization"],"extensionsRequired":["KHR_mesh_quantization"]"#
+            } else {
+                ""
+            };
+            let parent_kind = match semantic {
+                "TANGENT" | "COLOR_0" => "VEC4",
+                "TEXCOORD_0" => "VEC2",
+                _ => "VEC3",
+            };
+            let target = if morph {
+                format!(r#","targets":[{{"{semantic}":2}}]"#)
+            } else {
+                String::new()
+            };
+            let accessor = if morph { 1 } else { 2 };
+            let attributes = if semantic == "POSITION" {
+                format!(r#"{{"POSITION":{accessor}}}"#)
+            } else {
+                format!(r#"{{"POSITION":0,"{semantic}":{accessor}}}"#)
+            };
+            let bounds = if semantic == "POSITION" {
+                r#","min":[0,0,0],"max":[0,0,0]"#
+            } else {
+                ""
+            };
+            let json = format!(
+                r#"{{
+                "asset":{{"version":"{version}","minVersion":"{version}"}}{extension},
+                "accessors":[
+                    {{"componentType":5126,"count":1,"type":"VEC3","min":[0,0,0],"max":[0,0,0]}},
+                    {{"componentType":5126,"count":1,"type":"{parent_kind}"{bounds}}},
+                    {{"componentType":{component},"normalized":{normalized},"count":1,"type":"{kind}"{bounds}}}
+                ],
+                "meshes":[{{"primitives":[{{"attributes":{attributes}{target}}}]}}]
+            }}"#
+            );
+            let document = Document::from_json_bytes(json.as_bytes()).unwrap();
+            assert_eq!(document.validate(profile).is_ok(), valid, "{json}");
+        }
+    }
 }
 
 #[cfg(feature = "strict-validation")]
@@ -405,29 +538,22 @@ fn validation_rejects_malformed_file_aliases() {
 
 #[cfg(feature = "strict-validation")]
 #[test]
-fn validation_rejects_dangling_core_references_and_draft_types_in_20() {
+fn validation_rejects_dangling_core_references_and_proposed_accessor_types() {
     let dangling = Document::from_json_bytes(
         br#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":1}}]}]}"#,
     )
     .unwrap();
     assert!(dangling.validate(ValidationProfile::Gltf20).is_err());
 
-    let draft_component = Document::from_json_bytes(
-        br#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5130,"count":0,"type":"SCALAR"}]}"#,
-    )
-    .unwrap();
-    assert!(draft_component.validate(ValidationProfile::Gltf20).is_err());
-    assert!(draft_component
-        .validate(ValidationProfile::Gltf21Draft)
-        .is_ok());
-
-    let draft_components = Document::from_json_bytes(
-        br#"{"asset":{"version":"2.1"},"accessors":[{"componentType":5124,"count":0,"type":"SCALAR"},{"componentType":5130,"count":0,"type":"SCALAR"},{"componentType":5131,"count":0,"type":"SCALAR"},{"componentType":5134,"count":0,"type":"SCALAR"},{"componentType":5135,"count":0,"type":"SCALAR"}]}"#,
-    )
-    .unwrap();
-    assert!(draft_components
-        .validate(ValidationProfile::Gltf21Draft)
-        .is_ok());
+    for code in [5124, 5130, 5131, 5134, 5135] {
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"accessors":[{{"componentType":{code},"count":1,"type":"SCALAR"}}]}}"#
+        );
+        let document = Document::from_json_bytes(json.as_bytes()).unwrap();
+        assert_eq!(document.to_json_bytes().unwrap(), json.as_bytes());
+        assert!(document.validate(ValidationProfile::Gltf20).is_err());
+        assert!(document.validate(ValidationProfile::Gltf21Draft).is_err());
+    }
 }
 
 #[cfg(feature = "strict-validation")]
@@ -830,8 +956,14 @@ mod compression_tests {
         ];
         let normalized = |semantic: &str| (semantic == "COLOR_0").then_some(true);
 
-        let geometry =
-            crate::PackedGeometry::from_draco_mesh(&mesh, &contract, &normalized).unwrap();
+        let geometry = crate::PackedGeometry::from_draco_mesh_with_attributes(
+            &mesh,
+            &contract,
+            &normalized,
+            Vec::new(),
+            crate::PrimitiveMode::Triangles,
+        )
+        .unwrap();
 
         let flag = |semantic: &str| {
             geometry
@@ -842,6 +974,103 @@ mod compression_tests {
         };
         assert_eq!(flag("COLOR_0"), Some(true), "the accessor flag must win");
         assert_eq!(flag("POSITION"), Some(false), "and must not invent one");
+    }
+
+    #[test]
+    fn draco_reads_quantized_normals_in_and_outside_the_stream() {
+        use crate::container::{build_glb_from_json, GltfContainerFormat};
+        use draco_core::{
+            DataType, EncoderBuffer, EncoderOptions, GeometryAttributeType, Mesh, MeshEncoder,
+            PointAttribute,
+        };
+
+        let normals = [0, 0, 127].repeat(3);
+        for compressed in [false, true] {
+            let mut mesh = Mesh::new();
+            mesh.set_num_points(3);
+            mesh.set_num_faces(1);
+            mesh.set_face_from_indices(0, [0, 1, 2]);
+            let mut position = PointAttribute::new();
+            position.init(
+                GeometryAttributeType::Position,
+                3,
+                DataType::Float32,
+                false,
+                3,
+            );
+            let position_id = mesh.add_attribute(position);
+            let position_uid = mesh.attribute(position_id).unique_id();
+            let normal_mapping = if compressed {
+                let mut normal = PointAttribute::new();
+                normal.init(GeometryAttributeType::Normal, 3, DataType::Int8, false, 3);
+                assert!(normal.buffer_mut().try_write(0, &normals));
+                let id = mesh.add_attribute(normal);
+                format!(",\"NORMAL\":{}", mesh.attribute(id).unique_id())
+            } else {
+                String::new()
+            };
+            let mut options = EncoderOptions::new();
+            options.set_global_int("encoding_method", 0);
+            let mut encoder = MeshEncoder::new();
+            encoder.set_mesh(mesh);
+            let mut payload = EncoderBuffer::new();
+            encoder.encode(&options, &mut payload).ok().unwrap();
+            let mut bin = payload.data().to_vec();
+            let payload_len = bin.len();
+            bin.resize(payload_len.next_multiple_of(4), 0);
+            let offset = bin.len();
+            bin.extend_from_slice(&[0, 0, 127, 0].repeat(3));
+            let view = if compressed { "" } else { r#""bufferView":1,"# };
+            let json = format!(
+                r#"{{
+                "asset":{{"version":"2.0"}},
+                "extensionsUsed":["KHR_draco_mesh_compression","KHR_mesh_quantization"],
+                "extensionsRequired":["KHR_draco_mesh_compression","KHR_mesh_quantization"],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[{{"buffer":0,"byteLength":{payload_len}}},
+                    {{"buffer":0,"byteOffset":{offset},"byteLength":12,"byteStride":4}}],
+                "accessors":[
+                    {{"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[0,0,0]}},
+                    {{{view}"componentType":5120,"normalized":true,"count":3,"type":"VEC3"}}
+                ],
+                "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},
+                    "extensions":{{"KHR_draco_mesh_compression":{{"bufferView":0,"attributes":{{"POSITION":{position_uid}{normal_mapping}}}}}}}
+                }}]}}]}} "#,
+                bin.len()
+            );
+            let glb =
+                build_glb_from_json(json.as_bytes(), &bin, GltfContainerFormat::GlbV2).unwrap();
+            let mut import = parse(&glb, ValidationProfile::Gltf20).unwrap();
+            let location = crate::PrimitiveIndex::new(crate::MeshIndex(0), 0);
+            let geometry = import.read_primitive(location).unwrap();
+            let normal = geometry
+                .attributes()
+                .iter()
+                .find(|attr| attr.semantic() == "NORMAL")
+                .unwrap();
+            assert_eq!(normal.component_type(), crate::ComponentType::I8);
+            assert!(normal.normalized());
+            assert_eq!(normal.bytes(), normals);
+            if compressed {
+                let json = crate::JsonValue::parse(
+                    format!(r#"{{"bufferView":0,"attributes":{{"POSITION":{position_uid}{normal_mapping}}}}}"#).as_bytes(),
+                ).unwrap();
+                let extension = crate::DracoPrimitiveExtension::from_json(&json).unwrap();
+                let contract = crate::DracoPrimitiveContract::new()
+                    .with_profile(ValidationProfile::Gltf20)
+                    .with_attribute("POSITION", 3, false)
+                    .with_attribute("NORMAL", 3, true);
+                assert!(extension.decode(payload.data(), &contract).is_err());
+                assert_eq!(
+                    extension
+                        .decode(payload.data(), &contract.with_mesh_quantization(true))
+                        .unwrap(),
+                    geometry,
+                );
+            }
+            import.decompress_in_place().unwrap();
+            assert_eq!(import.read_primitive(location).unwrap(), geometry);
+        }
     }
 
     #[test]
@@ -1422,6 +1651,124 @@ mod compression_tests {
         );
     }
 
+    #[cfg(feature = "draco-encode")]
+    #[test]
+    fn draco_only_accepts_animation_pointers_outside_compacted_binary_collections() {
+        let source = br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1]}}],"nodes":[{"translation":[0,0,0]}],"extensions":{"KHR_lights_punctual":{"lights":[{"intensity":1}]}},"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"animations":[{"samplers":[{"input":0,"output":0}],"channels":[{"sampler":0,"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/materials/0/pbrMetallicRoughness/baseColorFactor"}}}},{"sampler":0,"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/nodes/0/translation"}}}},{"sampler":0,"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/extensions/KHR_lights_punctual/lights/0/intensity"}}}}]}],"extensionsUsed":["KHR_animation_pointer","KHR_lights_punctual"]}"#;
+        let mut import = parse(source, ValidationProfile::Gltf20).unwrap();
+        import
+            .compress_primitive(crate::MeshIndex(0), 0, crate::CompressionOptions::default())
+            .unwrap();
+
+        let pointers: Vec<_> = import.document().as_value()["animations"][0]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|channel| {
+                channel["target"]["extensions"][crate::KHR_ANIMATION_POINTER]["pointer"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            pointers,
+            [
+                "/materials/0/pbrMetallicRoughness/baseColorFactor",
+                "/nodes/0/translation",
+                "/extensions/KHR_lights_punctual/lights/0/intensity",
+            ]
+        );
+    }
+
+    #[cfg(feature = "draco-encode")]
+    #[test]
+    fn draco_only_rejects_animation_pointers_into_compacted_binary_collections() {
+        let template = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"animations":[{"samplers":[{"input":0,"output":0}],"channels":[{"sampler":0,"target":{"path":"pointer","extensions":{"KHR_animation_pointer":POINTER_EXTENSION}}}]}],"extensionsUsed":["KHR_animation_pointer"]}"#;
+        for (pointer, expected) in [
+            ("/accessors/0/count", "/accessors is compacted"),
+            ("/bufferViews/0/byteLength", "/bufferViews is compacted"),
+            ("/buffers/0/byteLength", "/buffers is compacted"),
+            ("/materials/0/name~2invalid", "not a valid JSON Pointer"),
+            ("materials/0/name", "not a valid JSON Pointer"),
+            ("", "must point to an asset property"),
+        ] {
+            let extension = format!(r#"{{"pointer":"{pointer}"}}"#);
+            let source = template.replace("POINTER_EXTENSION", &extension);
+            let mut import = parse(source.as_bytes(), ValidationProfile::Gltf20).unwrap();
+            let before = import.document().to_json_bytes().unwrap();
+            let error = import
+                .compress_primitive(crate::MeshIndex(0), 0, crate::CompressionOptions::default())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "{pointer:?} should be rejected with {expected:?}, got {error}"
+            );
+            assert_eq!(
+                import.document().to_json_bytes().unwrap(),
+                before,
+                "failed compression must leave the source document unchanged"
+            );
+        }
+
+        for extension in ["{}", r#"{"pointer":42}"#] {
+            let source = template.replace("POINTER_EXTENSION", extension);
+            let mut import = parse(source.as_bytes(), ValidationProfile::Gltf20).unwrap();
+            let error = import
+                .compress_primitive(crate::MeshIndex(0), 0, crate::CompressionOptions::default())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("pointer is missing or is not a string"),
+                "malformed extension {extension} should fail, got {error}"
+            );
+        }
+    }
+
+    #[cfg(feature = "draco-encode")]
+    #[test]
+    fn draco_compression_honours_explicit_position_quantization_grid() {
+        let source = br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        let mut import = parse(source, ValidationProfile::Gltf20).unwrap();
+        let mut options = crate::CompressionOptions::default();
+        options.quantization.position = Some(10);
+        options.position_quantization_grid = Some(crate::PositionQuantizationGrid {
+            origin: [-2.0, -2.0, -2.0],
+            range: 8.0,
+        });
+        import
+            .compress_primitive(crate::MeshIndex(0), 0, options)
+            .expect("compress with explicit position grid");
+
+        // Missing position bits must be rejected.
+        let mut import = parse(source, ValidationProfile::Gltf20).unwrap();
+        let bad_options = crate::CompressionOptions {
+            position_quantization_grid: Some(crate::PositionQuantizationGrid {
+                origin: [0.0, 0.0, 0.0],
+                range: 4.0,
+            }),
+            ..Default::default()
+        };
+        let err = import
+            .compress_primitive(crate::MeshIndex(0), 0, bad_options)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requires quantization.position bits"), "{err}");
+
+        // Non-positive range must be rejected.
+        let mut bad_range = crate::CompressionOptions::default();
+        bad_range.quantization.position = Some(10);
+        bad_range.position_quantization_grid = Some(crate::PositionQuantizationGrid {
+            origin: [0.0, 0.0, 0.0],
+            range: 0.0,
+        });
+        let err = import
+            .compress_primitive(crate::MeshIndex(0), 0, bad_range)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("finite and positive"), "{err}");
+    }
+
     /// Extensions Khronos ratified or released after the list was first
     /// written, checked against their published schemas: factors, booleans and
     /// texture bindings, no accessor or buffer view.
@@ -1677,7 +2024,7 @@ mod compression_tests {
     /// indices -- Draco's connectivity is always an explicit triangle list --
     /// and no real decoder (three.js's `DRACOLoader` among them) treats the
     /// declared mode as anything but TRIANGLES for a Draco primitive.
-    /// `from_draco_mesh` must not repeat the primitive's own claim.
+    /// `from_draco_mesh_with_attributes` must not repeat the primitive's own claim.
     #[test]
     fn draco_decode_ignores_a_strip_mode_the_source_primitive_declared() {
         let input = br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
@@ -2111,13 +2458,13 @@ fn a_sparse_accessor_without_a_view_is_held_to_the_import_limits() {
 
 #[cfg(feature = "geometry")]
 #[test]
-fn import_preserves_draft_half_float_accessors() {
+fn import_rejects_proposed_half_float_positions() {
     let input = br#"{"asset":{"version":"2.1"},"buffers":[{"byteLength":12,"uri":"mesh.bin"}],"bufferViews":[{"buffer":0,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5131,"count":2,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],"meshes":[{"primitives":[{"mode":0,"attributes":{"POSITION":0}}]}]}"#;
     let resolver = |uri: &str| match uri {
         "mesh.bin" => Ok(vec![0, 60, 0, 64, 0, 66, 0, 68, 0, 69, 0, 70]),
         _ => Err(crate::GltfError::ExternalResourceDenied(uri.into())),
     };
-    let import = crate::parse_with_options(
+    let result = crate::parse_with_options(
         input,
         None,
         Some(&resolver),
@@ -2126,14 +2473,8 @@ fn import_preserves_draft_half_float_accessors() {
         ValidationProfile::Gltf21Draft,
         &crate::ExtensionRegistry::default(),
     )
-    .unwrap();
-
-    let primitive = import
-        .read_primitive(crate::PrimitiveIndex::new(crate::MeshIndex(0), 0))
-        .unwrap();
-    let half = &primitive.attributes()[0];
-    assert_eq!(half.component_type(), crate::ComponentType::F16);
-    assert_eq!(half.bytes(), [0, 60, 0, 64, 0, 66, 0, 68, 0, 69, 0, 70]);
+    .and_then(|import| import.read_primitive(crate::PrimitiveIndex::new(crate::MeshIndex(0), 0)));
+    assert!(result.is_err_and(|error| error.to_string().contains("F16")));
 }
 
 #[cfg(feature = "draco-encode")]
@@ -2517,22 +2858,203 @@ fn write_primitive_preserves_non_geometry_fields_and_is_atomic() {
 
 #[cfg(feature = "write")]
 #[test]
-fn raw_writer_preserves_draft_64_bit_components() {
+fn quantized_normal_roundtrips_through_glb() {
+    for (ty, stride, normals) in [
+        (crate::ComponentType::I8, 4, [0, 0, 127].repeat(3)),
+        (
+            crate::ComponentType::I16,
+            8,
+            [0, 0, 0, 0, 255, 127].repeat(3),
+        ),
+    ] {
+        let mut attributes = packed_triangle(crate::ComponentType::F32)
+            .attributes()
+            .to_vec();
+        attributes.push(crate::PackedAttribute::new("NORMAL", 3, 3, ty, true, normals).unwrap());
+        let geometry =
+            crate::PackedGeometry::new(crate::PrimitiveMode::Triangles, attributes, None).unwrap();
+        for profile in [ValidationProfile::Gltf20, ValidationProfile::Gltf21Draft] {
+            assert!(geometry.validate(profile).is_err());
+            let scene = crate::Import::from_geometry(
+                &geometry,
+                profile,
+                crate::GeometryWriteOptions::default(),
+            )
+            .unwrap();
+            let bytes = scene.to_bytes(crate::OutputFormat::GlbV2).unwrap();
+            let scene = parse(&bytes, profile).unwrap();
+            let location = crate::PrimitiveIndex::new(crate::MeshIndex(0), 0);
+            assert_eq!(
+                scene.document().as_value()["bufferViews"][1]["byteStride"].as_u64(),
+                Some(stride)
+            );
+            assert_eq!(scene.read_primitive(location).unwrap(), geometry);
+            assert_eq!(
+                scene.read_primitives(&[location]).unwrap().as_slice(),
+                std::slice::from_ref(&geometry)
+            );
+        }
+    }
+}
+
+#[cfg(feature = "read")]
+#[test]
+fn quantized_normal_requires_valid_type_and_extension_declaration() {
+    use crate::container::{build_glb_from_json, GltfContainerFormat};
+
+    let location = crate::PrimitiveIndex::new(crate::MeshIndex(0), 0);
+    let mut bin = vec![0; 36];
+    bin.extend_from_slice(&[0, 0, 127, 0].repeat(3));
+    for profile in [ValidationProfile::Gltf20, ValidationProfile::Gltf21Draft] {
+        let version = if profile == ValidationProfile::Gltf20 {
+            "2.0"
+        } else {
+            "2.1"
+        };
+        for (used, required, ty, normalized, valid) in [
+            (true, true, 5120, true, true),
+            (false, false, 5120, true, false),
+            (true, false, 5120, true, false),
+            (false, true, 5120, true, false),
+            (true, true, 5120, false, false),
+            (true, true, 5121, true, false),
+        ] {
+            let declared = |enabled| {
+                if enabled {
+                    r#"["KHR_mesh_quantization"]"#
+                } else {
+                    "[]"
+                }
+            };
+            let (used, required) = (declared(used), declared(required));
+            let json = format!(
+                r#"{{
+            "asset":{{"version":"{version}","minVersion":"{version}"}},
+            "extensionsUsed":{used},"extensionsRequired":{required},
+            "buffers":[{{"byteLength":48}}],
+            "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12,"byteStride":4}}],
+            "accessors":[
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[0,0,0]}},
+                {{"bufferView":1,"componentType":{ty},"normalized":{normalized},"count":3,"type":"VEC3"}}
+            ],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}}}}]}}]
+        }}"#
+            );
+            let bytes =
+                build_glb_from_json(json.as_bytes(), &bin, GltfContainerFormat::GlbV2).unwrap();
+            let result = parse(&bytes, profile).and_then(|scene| scene.read_primitive(location));
+            assert_eq!(result.is_ok(), valid, "{json}: {result:?}");
+            if let Ok(geometry) = result {
+                let normal = geometry
+                    .attributes()
+                    .iter()
+                    .find(|attr| attr.semantic() == "NORMAL")
+                    .unwrap();
+                assert_eq!(normal.component_type(), crate::ComponentType::I8);
+                assert!(normal.normalized());
+                assert_eq!(normal.bytes(), [0, 0, 127].repeat(3));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "write")]
+#[test]
+fn quantized_geometry_write_requires_the_destination_extension_and_is_atomic() {
+    let core = packed_triangle(crate::ComponentType::F32);
+    let geometry = crate::PackedGeometry::new(
+        crate::PrimitiveMode::Triangles,
+        vec![crate::PackedAttribute::new(
+            "POSITION",
+            3,
+            3,
+            crate::ComponentType::I16,
+            false,
+            [
+                (-2i16).to_le_bytes(),
+                0i16.to_le_bytes(),
+                4i16.to_le_bytes(),
+            ]
+            .concat()
+            .repeat(3),
+        )
+        .unwrap()],
+        None,
+    )
+    .unwrap();
+    let options = crate::GeometryWriteOptions::default();
+    let location = crate::PrimitiveIndex::new(crate::MeshIndex(0), 0);
+    let mut destination =
+        crate::Import::from_geometry(&core, ValidationProfile::Gltf20, options).unwrap();
+    let before = destination.to_bytes(crate::OutputFormat::GlbV2).unwrap();
+    assert!(destination
+        .write_primitive(location, &geometry, options)
+        .is_err());
+    assert!(destination
+        .push_primitive(crate::MeshIndex(0), &geometry, options)
+        .is_err());
+    assert_eq!(
+        destination.to_bytes(crate::OutputFormat::GlbV2).unwrap(),
+        before
+    );
+
+    let mut quantized =
+        crate::Import::from_geometry(&geometry, ValidationProfile::Gltf20, options).unwrap();
+    quantized
+        .write_primitive(location, &geometry, options)
+        .unwrap();
+    let appended = quantized
+        .push_primitive(crate::MeshIndex(0), &geometry, options)
+        .unwrap();
+    assert_eq!(quantized.read_primitive(appended).unwrap(), geometry);
+    let position = quantized
+        .document()
+        .accessor(crate::AccessorIndex(1))
+        .unwrap();
+    assert_eq!(
+        position
+            .value()
+            .get("min")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .as_f64(),
+        Some(-2.0)
+    );
+    assert_eq!(quantized.read_primitive(location).unwrap(), geometry);
+    #[cfg(feature = "draco-encode")]
+    {
+        let before = quantized.to_bytes(crate::OutputFormat::GlbV2).unwrap();
+        assert!(quantized
+            .compress_primitive(crate::MeshIndex(0), 0, crate::CompressionOptions::default(),)
+            .is_err());
+        assert_eq!(
+            quantized.to_bytes(crate::OutputFormat::GlbV2).unwrap(),
+            before
+        );
+    }
+}
+
+#[cfg(feature = "write")]
+#[test]
+fn raw_writer_rejects_proposed_64_bit_components() {
     let geometry = packed_triangle(crate::ComponentType::F64);
-    let import = crate::Import::from_geometry(
+    let result = crate::Import::from_geometry(
         &geometry,
         ValidationProfile::Gltf21Draft,
         crate::GeometryWriteOptions::default(),
-    )
-    .unwrap();
-    let read = import
-        .read_primitive(crate::PrimitiveIndex::new(crate::MeshIndex(0), 0))
-        .unwrap();
-    assert_eq!(read, geometry);
-    assert_eq!(
-        import.document().as_value()["accessors"][0]["componentType"].as_u64(),
-        Some(5130)
     );
+    assert!(matches!(
+        result,
+        Err(crate::Error::Geometry(
+            crate::GeometryError::ComponentTypeProfile {
+                component_type: crate::ComponentType::F64,
+                profile: ValidationProfile::Gltf21Draft,
+            }
+        ))
+    ));
 }
 
 #[cfg(feature = "draco-encode")]
@@ -2594,4 +3116,837 @@ fn deep_documents_survive_the_encode_safety_walk() {
     import
         .ensure_document_binary_transform_safe()
         .expect("no extensions, so the check passes");
+}
+
+/// The spec's component-type table for the splat attributes, as
+/// `validate_semantic_accessor` enforces it: a normalized signed rotation and
+/// a scale in either unsigned form are ordinary storage, an unnormalized
+/// rotation is not, and the harmonics are float only on an exact pattern.
+#[cfg(feature = "draco-encode")]
+#[test]
+fn splat_semantics_follow_the_spec_component_table() {
+    use crate::geometry::{validate_semantic_accessor, GLTF_COMPONENT_FLOAT};
+
+    const BYTE: u32 = 5120;
+    const UNSIGNED_BYTE: u32 = 5121;
+    const SHORT: u32 = 5122;
+    const UNSIGNED_SHORT: u32 = 5123;
+
+    // A quaternion of rotation: float, or a normalized signed integer.
+    assert!(validate_semantic_accessor(
+        "KHR_gaussian_splatting:ROTATION",
+        "VEC4",
+        GLTF_COMPONENT_FLOAT,
+        false
+    )
+    .is_ok());
+    assert!(
+        validate_semantic_accessor("KHR_gaussian_splatting:ROTATION", "VEC4", BYTE, true).is_ok()
+    );
+    assert!(
+        validate_semantic_accessor("KHR_gaussian_splatting:ROTATION", "VEC4", SHORT, true).is_ok()
+    );
+    assert!(
+        validate_semantic_accessor("KHR_gaussian_splatting:ROTATION", "VEC4", BYTE, false).is_err(),
+        "an unnormalized signed rotation is not in the spec"
+    );
+    assert!(
+        validate_semantic_accessor(
+            "KHR_gaussian_splatting:ROTATION",
+            "VEC3",
+            GLTF_COMPONENT_FLOAT,
+            false
+        )
+        .is_err(),
+        "a rotation is a quaternion"
+    );
+
+    // Non-negative extents: float, or an unsigned integer of either width,
+    // normalized or not -- the one kind that allows both.
+    assert!(validate_semantic_accessor(
+        "KHR_gaussian_splatting:SCALE",
+        "VEC3",
+        GLTF_COMPONENT_FLOAT,
+        false
+    )
+    .is_ok());
+    assert!(validate_semantic_accessor(
+        "KHR_gaussian_splatting:SCALE",
+        "VEC3",
+        UNSIGNED_BYTE,
+        true
+    )
+    .is_ok());
+    assert!(validate_semantic_accessor(
+        "KHR_gaussian_splatting:SCALE",
+        "VEC3",
+        UNSIGNED_BYTE,
+        false
+    )
+    .is_ok());
+    assert!(validate_semantic_accessor(
+        "KHR_gaussian_splatting:SCALE",
+        "VEC3",
+        UNSIGNED_SHORT,
+        true
+    )
+    .is_ok());
+    assert!(
+        validate_semantic_accessor("KHR_gaussian_splatting:SCALE", "VEC3", SHORT, true).is_err(),
+        "a signed scale is not in the spec"
+    );
+    assert!(
+        validate_semantic_accessor(
+            "KHR_gaussian_splatting:SCALE",
+            "VEC4",
+            GLTF_COMPONENT_FLOAT,
+            false
+        )
+        .is_err(),
+        "a scale is an extent"
+    );
+
+    // A normalized linear opacity: float, or a normalized unsigned integer.
+    assert!(validate_semantic_accessor(
+        "KHR_gaussian_splatting:OPACITY",
+        "SCALAR",
+        GLTF_COMPONENT_FLOAT,
+        false
+    )
+    .is_ok());
+    assert!(validate_semantic_accessor(
+        "KHR_gaussian_splatting:OPACITY",
+        "SCALAR",
+        UNSIGNED_BYTE,
+        true
+    )
+    .is_ok());
+    assert!(
+        validate_semantic_accessor(
+            "KHR_gaussian_splatting:OPACITY",
+            "SCALAR",
+            UNSIGNED_BYTE,
+            false
+        )
+        .is_err(),
+        "an unnormalized opacity is not in the spec"
+    );
+    assert!(
+        validate_semantic_accessor(
+            "KHR_gaussian_splatting:OPACITY",
+            "VEC4",
+            GLTF_COMPONENT_FLOAT,
+            false
+        )
+        .is_err(),
+        "an opacity is a scalar"
+    );
+
+    // The harmonics: float only, VEC3, on the pattern the spec names --
+    // degree 0..=3 with an order of at most two per degree.
+    for semantic in [
+        "KHR_gaussian_splatting:SH_DEGREE_0_COEF_0",
+        "KHR_gaussian_splatting:SH_DEGREE_1_COEF_2",
+        "KHR_gaussian_splatting:SH_DEGREE_2_COEF_4",
+        "KHR_gaussian_splatting:SH_DEGREE_3_COEF_6",
+    ] {
+        assert!(
+            validate_semantic_accessor(semantic, "VEC3", GLTF_COMPONENT_FLOAT, false).is_ok(),
+            "{semantic} is in the spec"
+        );
+        assert!(
+            validate_semantic_accessor(semantic, "VEC3", UNSIGNED_BYTE, true).is_err(),
+            "{semantic} is float only"
+        );
+        assert!(
+            validate_semantic_accessor(semantic, "VEC4", GLTF_COMPONENT_FLOAT, false).is_err(),
+            "{semantic} is an RGB coefficient"
+        );
+    }
+    assert!(
+        validate_semantic_accessor(
+            "KHR_gaussian_splatting:SH_DEGREE_4_COEF_0",
+            "VEC3",
+            GLTF_COMPONENT_FLOAT,
+            false
+        )
+        .is_err(),
+        "the spec stops at degree 3"
+    );
+    assert!(
+        validate_semantic_accessor(
+            "KHR_gaussian_splatting:SH_DEGREE_1_COEF_3",
+            "VEC3",
+            GLTF_COMPONENT_FLOAT,
+            false
+        )
+        .is_err(),
+        "degree 1 carries orders 0..=2 only"
+    );
+    assert!(
+        validate_semantic_accessor(
+            "KHR_gaussian_splatting:SH_DEGREE_0_COEF_1",
+            "VEC3",
+            GLTF_COMPONENT_FLOAT,
+            false
+        )
+        .is_err(),
+        "degree 0 carries one coefficient only"
+    );
+    assert!(
+        validate_semantic_accessor(
+            "KHR_gaussian_splatting:SOMETHING_ELSE",
+            "VEC3",
+            GLTF_COMPONENT_FLOAT,
+            false
+        )
+        .is_err(),
+        "a name the spec does not define is refused"
+    );
+}
+
+/// A splat primitive: `POSITION` plus one attribute of each kind the
+/// `KHR_gaussian_splatting` spec defines, over five points.
+#[cfg(feature = "draco-encode")]
+fn splat_geometry() -> crate::PackedGeometry {
+    use crate::{ComponentType, PackedAttribute, PackedGeometry, PrimitiveMode};
+
+    const POINTS: usize = 5;
+    let build = |semantic: &str, components: u8, fill: f32| {
+        let mut bytes = Vec::new();
+        for point in 0..POINTS {
+            for component in 0..u32::from(components) {
+                let value =
+                    ((point as f32 + 1.0) * fill * (component as f32 + 1.0) + 0.125).to_le_bytes();
+                bytes.extend_from_slice(&value);
+            }
+        }
+        PackedAttribute::new(
+            semantic,
+            POINTS,
+            components,
+            ComponentType::F32,
+            false,
+            bytes,
+        )
+        .unwrap()
+    };
+
+    let attributes = vec![
+        build("POSITION", 3, 1.0),
+        build("KHR_gaussian_splatting:ROTATION", 4, 0.5),
+        build("KHR_gaussian_splatting:SCALE", 3, 0.25),
+        build("KHR_gaussian_splatting:OPACITY", 1, 0.75),
+        build("KHR_gaussian_splatting:SH_DEGREE_0_COEF_0", 3, 0.125),
+        build("KHR_gaussian_splatting:SH_DEGREE_1_COEF_2", 3, 0.0625),
+    ];
+    PackedGeometry::new(PrimitiveMode::Points, attributes, None).unwrap()
+}
+
+/// A `KHR_gaussian_splatting` primitive compresses when `allow_points` asks
+/// for it: the payload goes through the point-cloud coder, the primitive keeps
+/// its `mode: 0`, and no index accessor appears -- a point cloud has no faces,
+/// so the extension has no indices to name. What it wrote reads back as what
+/// it is, through the document's own reader, splat semantics included.
+#[cfg(feature = "draco-encode")]
+#[test]
+fn a_splat_primitive_compresses_as_a_point_cloud_when_allowed() {
+    use crate::{CompressionOptions, GeometryWriteOptions, Import, MeshIndex, QuantizationBits};
+
+    let mut import = Import::from_geometry(
+        &splat_geometry(),
+        ValidationProfile::Gltf20,
+        GeometryWriteOptions::default(),
+    )
+    .unwrap();
+    let report = import
+        .compress_primitive(
+            MeshIndex(0),
+            0,
+            CompressionOptions {
+                allow_points: true,
+                quantization: QuantizationBits {
+                    position: Some(14),
+                    generic: Some(10),
+                    ..QuantizationBits::NONE
+                },
+                ..CompressionOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(report.encoded_bytes > 0);
+
+    let primitive = &import.document().as_value()["meshes"][0]["primitives"][0];
+    assert_eq!(primitive["mode"].as_u64(), Some(0));
+    assert!(
+        primitive.get("indices").is_none(),
+        "a point cloud must not gain an index accessor"
+    );
+    let extension = &primitive["extensions"]["KHR_draco_mesh_compression"];
+    assert_eq!(
+        extension["attributes"]
+            .as_object()
+            .map(|object| object.len()),
+        Some(6),
+        "every splat attribute rides the extension's map"
+    );
+    assert!(import.document().as_value()["extensionsRequired"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|name| name.as_str() == Some("KHR_draco_mesh_compression")));
+
+    let bytes = import.to_bytes(crate::OutputFormat::GlbV2).unwrap();
+    let reloaded = parse(&bytes, ValidationProfile::Gltf20).unwrap();
+    let geometry = reloaded
+        .read_primitive(crate::PrimitiveIndex::new(MeshIndex(0), 0))
+        .unwrap();
+    assert_eq!(geometry.mode(), crate::PrimitiveMode::Points);
+    assert!(geometry.indices().is_none());
+    assert_eq!(geometry.attributes().len(), 6);
+    for attribute in geometry.attributes() {
+        assert_eq!(attribute.count(), 5, "{} lost points", attribute.semantic());
+    }
+}
+
+#[cfg(feature = "draco-encode")]
+fn experimental_splat_scene() -> crate::Import {
+    use crate::{
+        ComponentType, GeometryWriteOptions, Import, JsonValue, PackedAttribute, PackedGeometry,
+        PrimitiveMode,
+    };
+
+    fn attribute<const N: usize>(semantic: &str, rows: [[f32; N]; 4]) -> PackedAttribute {
+        let bytes = rows
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        PackedAttribute::new(
+            semantic,
+            rows.len(),
+            N as u8,
+            ComponentType::F32,
+            false,
+            bytes,
+        )
+        .unwrap()
+    }
+
+    let geometry = PackedGeometry::new(
+        PrimitiveMode::Points,
+        vec![
+            attribute(
+                "POSITION",
+                [[0., 0., 0.], [1., 0., 0.], [0., 2., 0.], [0., 0., 3.]],
+            ),
+            attribute(
+                "KHR_gaussian_splatting:ROTATION",
+                [
+                    [0., 0., 0., 1.],
+                    [1., 0., 0., 0.],
+                    [0., 1., 0., 0.],
+                    [0., 0., 1., 0.],
+                ],
+            ),
+            attribute(
+                "KHR_gaussian_splatting:SCALE",
+                [[1., 2., 3.], [2., 3., 4.], [3., 4., 5.], [4., 5., 6.]],
+            ),
+            attribute(
+                "KHR_gaussian_splatting:OPACITY",
+                [[0.125], [0.25], [0.5], [1.]],
+            ),
+            attribute(
+                "KHR_gaussian_splatting:SH_DEGREE_0_COEF_0",
+                [[0., 0., 0.], [0.5, 0., 0.], [0., 0.5, 0.], [0., 0., 0.5]],
+            ),
+        ],
+        None,
+    )
+    .unwrap();
+    let mut scene = Import::from_geometry(
+        &geometry,
+        ValidationProfile::Gltf20,
+        GeometryWriteOptions::default(),
+    )
+    .unwrap();
+    let root = scene.document_mut().as_value_mut();
+    let base = crate::splat_draco::BASE;
+    root["extensionsUsed"] = JsonValue::Array(vec![JsonValue::from(base)]);
+    root["meshes"][0]["primitives"][0]["extensions"][base] = JsonValue::object([
+        ("kernel", JsonValue::from("ellipse")),
+        ("colorSpace", JsonValue::from("srgb_rec709_display")),
+    ]);
+    scene
+}
+
+#[cfg(feature = "draco-encode")]
+#[test]
+fn experimental_splat_writer_roundtrips_alongside_a_draco_mesh() {
+    use crate::{
+        ComponentType, CompressionMode, CompressionOptions, GeometryWriteOptions, MeshIndex,
+        OutputFormat, PrimitiveIndex,
+    };
+
+    let mut scene = experimental_splat_scene();
+    let mesh = MeshIndex(0);
+    let splat = PrimitiveIndex::new(mesh, 0);
+    let source = scene.read_primitive(splat).unwrap();
+    let triangle = packed_triangle(ComponentType::F32);
+    let triangle_location = scene
+        .push_primitive(mesh, &triangle, GeometryWriteOptions::default())
+        .unwrap();
+
+    let mut options = CompressionOptions {
+        compress_splats: true,
+        mode: CompressionMode::Fallback,
+        ..CompressionOptions::default()
+    };
+    let original = scene.to_bytes(OutputFormat::GlbV2).unwrap();
+    assert!(scene.compress_primitive(mesh, 0, options).is_err());
+    assert_eq!(scene.to_bytes(OutputFormat::GlbV2).unwrap(), original);
+
+    options.mode = CompressionMode::DracoOnly;
+    scene.compress_primitive(mesh, 0, options).unwrap();
+    let primitive = scene.document().primitive(mesh, 0).unwrap();
+    assert!(crate::extensions::splat_draco_extension(primitive.value()).is_some());
+    assert!(primitive
+        .extension(crate::KHR_DRACO_MESH_COMPRESSION)
+        .is_none());
+    scene
+        .compress_primitive(mesh, triangle_location.primitive, options)
+        .unwrap();
+
+    let bytes = scene.to_bytes(OutputFormat::GlbV2).unwrap();
+    let mut scene = parse(&bytes, ValidationProfile::Gltf20).unwrap();
+    let decoded = scene.read_primitives(&[splat, triangle_location]).unwrap();
+    let assert_splats = |actual: &crate::PackedGeometry| {
+        assert_eq!(actual.mode(), source.mode());
+        assert!(actual.indices().is_none());
+        assert_eq!(actual.attributes().len(), source.attributes().len());
+        for expected in source.attributes() {
+            assert!(
+                actual
+                    .attributes()
+                    .iter()
+                    .any(|attribute| attribute == expected),
+                "splat attribute {} differs",
+                expected.semantic()
+            );
+        }
+    };
+    assert_splats(&decoded[0]);
+    assert_eq!(
+        decoded[1].indices().unwrap().count(),
+        triangle.indices().unwrap().count()
+    );
+    assert!(scene
+        .document()
+        .primitive(mesh, triangle_location.primitive)
+        .unwrap()
+        .extension(crate::KHR_DRACO_MESH_COMPRESSION)
+        .is_some());
+
+    scene.decompress_in_place().unwrap();
+    assert_splats(&scene.read_primitive(splat).unwrap());
+    let root = scene.document().as_value();
+    for field in ["extensionsUsed", "extensionsRequired"] {
+        let names = root[field].as_array().unwrap();
+        assert!(names
+            .iter()
+            .any(|name| name.as_str() == Some("KHR_gaussian_splatting")));
+        assert!(names
+            .iter()
+            .all(|name| name.as_str() != Some(crate::extensions::SPLAT_DRACO)));
+    }
+}
+
+/// The same primitive, with a fallback kept: the ordinary accessors are
+/// rewritten from what the Draco buffer decodes to, per the spec, and the
+/// extension is used but not required.
+#[cfg(feature = "draco-encode")]
+#[test]
+fn a_compressed_point_clouds_fallback_decodes_from_the_draco_buffer() {
+    use crate::{
+        CompressionMode, CompressionOptions, GeometryWriteOptions, Import, MeshIndex,
+        QuantizationBits,
+    };
+
+    let mut import = Import::from_geometry(
+        &splat_geometry(),
+        ValidationProfile::Gltf20,
+        GeometryWriteOptions::default(),
+    )
+    .unwrap();
+    let report = import
+        .compress_primitive(
+            MeshIndex(0),
+            0,
+            CompressionOptions {
+                allow_points: true,
+                mode: CompressionMode::Fallback,
+                quantization: QuantizationBits {
+                    position: Some(14),
+                    ..QuantizationBits::NONE
+                },
+                ..CompressionOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(report.encoded_bytes > 0);
+
+    let primitive = &import.document().as_value()["meshes"][0]["primitives"][0];
+    assert_eq!(primitive["mode"].as_u64(), Some(0));
+    assert!(primitive.get("indices").is_none());
+    for semantic in ["POSITION", "KHR_gaussian_splatting:OPACITY"] {
+        assert!(
+            primitive["attributes"].get(semantic).is_some(),
+            "the fallback keeps {semantic} as an ordinary accessor"
+        );
+    }
+    assert!(matches!(
+        primitive["extensions"]["KHR_draco_mesh_compression"],
+        crate::JsonValue::Object(_)
+    ));
+    let required = import.document().as_value()["extensionsRequired"].as_array();
+    assert!(
+        required.is_none()
+            || !required
+                .unwrap()
+                .iter()
+                .any(|name| name.as_str() == Some("KHR_draco_mesh_compression")),
+        "a fallback is not required"
+    );
+}
+
+/// An indexed points primitive compresses the points its indices name, and
+/// the index accessor goes with them: a compressed cloud has no indices, so
+/// the one the source carried -- now naming a buffer of stale gather data --
+/// must not survive the transform.
+#[cfg(feature = "draco-encode")]
+#[test]
+fn an_indexed_points_primitive_compresses_without_keeping_its_indices() {
+    use crate::{
+        ComponentType, CompressionOptions, GeometryWriteOptions, Import, MeshIndex,
+        PackedAttribute, PackedGeometry, PackedIndices, PrimitiveMode,
+    };
+
+    let positions: Vec<u8> = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let geometry = PackedGeometry::new(
+        PrimitiveMode::Points,
+        vec![PackedAttribute::new("POSITION", 3, 3, ComponentType::F32, false, positions).unwrap()],
+        // Three points named out of three positions, in an order the encode
+        // gathers: the encoded cloud has three points and no indices.
+        Some(PackedIndices::new(3, ComponentType::U8, vec![0, 2, 1]).unwrap()),
+    )
+    .unwrap();
+    let mut import = Import::from_geometry(
+        &geometry,
+        ValidationProfile::Gltf20,
+        GeometryWriteOptions::default(),
+    )
+    .unwrap();
+    let primitive = &import.document().as_value()["meshes"][0]["primitives"][0];
+    assert_eq!(primitive["mode"].as_u64(), Some(0));
+    assert!(primitive.get("indices").is_some(), "the source is indexed");
+
+    import
+        .compress_primitive(
+            MeshIndex(0),
+            0,
+            CompressionOptions {
+                allow_points: true,
+                ..CompressionOptions::default()
+            },
+        )
+        .unwrap();
+
+    let primitive = &import.document().as_value()["meshes"][0]["primitives"][0];
+    assert_eq!(primitive["mode"].as_u64(), Some(0));
+    assert!(
+        primitive.get("indices").is_none(),
+        "a compressed point cloud must not keep the source's index accessor"
+    );
+
+    // And what it wrote reads back as the gathered points, unindexed.
+    let bytes = import.to_bytes(crate::OutputFormat::GlbV2).unwrap();
+    let reloaded = parse(&bytes, ValidationProfile::Gltf20).unwrap();
+    let geometry = reloaded
+        .read_primitive(crate::PrimitiveIndex::new(MeshIndex(0), 0))
+        .unwrap();
+    assert_eq!(geometry.mode(), crate::PrimitiveMode::Points);
+    assert!(geometry.indices().is_none());
+    assert_eq!(geometry.vertex_count(), 3);
+}
+
+#[cfg(feature = "draco-encode")]
+#[test]
+fn experimental_splat_contract_refuses_non_canonical_sh_names() {
+    use crate::{CompressionMode, CompressionOptions, JsonValue, MeshIndex};
+
+    let mut scene = experimental_splat_scene();
+    let options = CompressionOptions {
+        compress_splats: true,
+        mode: CompressionMode::DracoOnly,
+        ..CompressionOptions::default()
+    };
+    scene.compress_primitive(MeshIndex(0), 0, options).unwrap();
+    let primitive = scene.document().primitive(MeshIndex(0), 0).unwrap();
+    crate::splat_draco::contract(scene.document(), primitive).unwrap();
+
+    // Each spelling names a coefficient only when read as a number, which the
+    // spec's one-digit pattern does not; the alias must not pass for one.
+    for alias in [
+        "SH_DEGREE_00_COEF_0",
+        "SH_DEGREE_0_COEF_00",
+        "SH_DEGREE_+0_COEF_0",
+    ] {
+        let mut scene = scene.clone();
+        let semantic = format!("KHR_gaussian_splatting:{alias}");
+        let root = scene.document_mut().as_value_mut();
+        let primitive = &mut root["meshes"][0]["primitives"][0];
+        let accessor = primitive["attributes"]["KHR_gaussian_splatting:SH_DEGREE_0_COEF_0"]
+            .as_u64()
+            .unwrap();
+        primitive["attributes"][semantic.as_str()] = JsonValue::from(accessor);
+        primitive["extensions"][crate::splat_draco::BASE]["extensions"]
+            [crate::extensions::SPLAT_DRACO]["attributes"][semantic.as_str()] =
+            JsonValue::from(99u64);
+        let primitive = scene.document().primitive(MeshIndex(0), 0).unwrap();
+        assert!(
+            crate::splat_draco::contract(scene.document(), primitive).is_err(),
+            "{alias} was accepted as an SH coefficient"
+        );
+    }
+}
+
+#[cfg(feature = "draco-encode")]
+#[test]
+fn experimental_splat_writer_expands_repeated_indices() {
+    use crate::{
+        ComponentType, CompressionOptions, GeometryWriteOptions, MeshIndex, OutputFormat,
+        PackedGeometry, PackedIndices, PrimitiveIndex, PrimitiveMode,
+    };
+    let mut scene = experimental_splat_scene();
+    let mesh = MeshIndex(0);
+    let primitive = PrimitiveIndex::new(mesh, 0);
+    let source = scene.read_primitive(primitive).unwrap();
+    let indices = [3u8, 0, 3, 1];
+    let indexed = PackedGeometry::new(
+        PrimitiveMode::Points,
+        source.attributes().to_vec(),
+        Some(PackedIndices::new(indices.len(), ComponentType::U8, indices.to_vec()).unwrap()),
+    )
+    .unwrap();
+    scene
+        .write_primitive(primitive, &indexed, GeometryWriteOptions::default())
+        .unwrap();
+    assert!(scene
+        .document()
+        .primitive(mesh, 0)
+        .unwrap()
+        .indices()
+        .is_some());
+
+    scene
+        .compress_primitive(
+            mesh,
+            0,
+            CompressionOptions {
+                compress_splats: true,
+                encoding_method: 1,
+                ..CompressionOptions::default()
+            },
+        )
+        .unwrap();
+
+    let bytes = scene.to_bytes(OutputFormat::GlbV2).unwrap();
+    let reopened = parse(&bytes, ValidationProfile::Gltf20).unwrap();
+    let reference = reopened.document().primitive(mesh, 0).unwrap();
+    assert!(reference.indices().is_none());
+    assert!(crate::extensions::splat_draco_extension(reference.value()).is_some());
+    let decoded = reopened.read_primitive(primitive).unwrap();
+    assert_eq!(decoded.vertex_count(), indices.len());
+    assert_eq!(decoded.attributes().len(), source.attributes().len());
+    for actual in decoded.attributes() {
+        let original = source
+            .attributes()
+            .iter()
+            .find(|attribute| attribute.semantic() == actual.semantic())
+            .unwrap();
+        let width = usize::from(original.components()) * original.component_type().byte_width();
+        let expected: Vec<_> = indices
+            .iter()
+            .flat_map(|&index| {
+                let offset = usize::from(index) * width;
+                original.bytes()[offset..offset + width].iter().copied()
+            })
+            .collect();
+        assert_eq!(actual.bytes(), expected, "{}", actual.semantic());
+    }
+}
+
+/// `POINTS` stays opt-in: without `allow_points` the primitive is refused
+/// exactly as it always was, whatever its attributes are named.
+#[cfg(feature = "draco-encode")]
+#[test]
+fn a_points_primitive_is_refused_without_allow_points() {
+    use crate::{CompressionOptions, GeometryWriteOptions, Import, MeshIndex};
+
+    let mut import = Import::from_geometry(
+        &splat_geometry(),
+        ValidationProfile::Gltf20,
+        GeometryWriteOptions::default(),
+    )
+    .unwrap();
+    let error = import
+        .compress_primitive(MeshIndex(0), 0, CompressionOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("allow_points"),
+        "the refusal should say what unlocks it, got: {error}"
+    );
+}
+
+/// A morph-targeted primitive cannot be point-cloud compressed: the cloud
+/// carries no connectivity for targets to ride on, and saying so beats
+/// silently dropping them.
+#[cfg(feature = "draco-encode")]
+#[test]
+fn a_points_primitive_with_morph_targets_is_refused() {
+    use crate::{CompressionOptions, GeometryWriteOptions, Import, MeshIndex};
+
+    let mut import = Import::from_geometry(
+        &splat_geometry(),
+        ValidationProfile::Gltf20,
+        GeometryWriteOptions::default(),
+    )
+    .unwrap();
+    // Morph targets are added the way a document carries them: a `targets`
+    // array on the primitive.
+    import.document_mut().as_value_mut()["meshes"][0]["primitives"][0]["targets"] =
+        crate::JsonValue::Array(vec![crate::JsonValue::object([(
+            "POSITION",
+            crate::JsonValue::from(0u64),
+        )])]);
+
+    let error = import
+        .compress_primitive(
+            MeshIndex(0),
+            0,
+            CompressionOptions {
+                allow_points: true,
+                ..CompressionOptions::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("morph targets"),
+        "the refusal should say why, got: {error}"
+    );
+}
+
+/// A semantic name the extension does not define is refused at the attribute
+/// read, not carried as a custom attribute: the spec names its kinds exactly,
+/// and a typo in one is a broken splat, not a generic column.
+#[cfg(feature = "draco-encode")]
+#[test]
+fn an_unknown_splat_semantic_is_refused() {
+    use crate::{CompressionOptions, GeometryWriteOptions, Import, MeshIndex};
+
+    let geometry = crate::PackedGeometry::new(
+        crate::PrimitiveMode::Points,
+        vec![
+            crate::PackedAttribute::new(
+                "POSITION",
+                1,
+                3,
+                crate::ComponentType::F32,
+                false,
+                vec![0u8; 12],
+            )
+            .unwrap(),
+            crate::PackedAttribute::new(
+                "KHR_gaussian_splatting:Rottaion",
+                1,
+                4,
+                crate::ComponentType::F32,
+                false,
+                vec![0u8; 16],
+            )
+            .unwrap(),
+        ],
+        None,
+    )
+    .unwrap();
+    let mut import = Import::from_geometry(
+        &geometry,
+        ValidationProfile::Gltf20,
+        GeometryWriteOptions::default(),
+    )
+    .unwrap();
+    let error = import
+        .compress_primitive(
+            MeshIndex(0),
+            0,
+            CompressionOptions {
+                allow_points: true,
+                ..CompressionOptions::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("KHR_gaussian_splatting:Rottaion"),
+        "the refusal should name the semantic, got: {error}"
+    );
+}
+
+/// The host-neutral encoder takes a `POINTS` primitive on the same terms
+/// [`Import::compress_primitive`](crate::Import::compress_primitive) does --
+/// strictly opt-in, no indices to declare, and what its fallback decodes is a
+/// point cloud, not a triangle list with none.
+#[cfg(feature = "draco-encode")]
+#[test]
+fn the_host_neutral_encoder_takes_a_points_primitive_when_allowed() {
+    use crate::{CompressionOptions, DracoPrimitiveEncoding, PrimitiveMode, QuantizationBits};
+
+    // Refused without the option, exactly as the document path refuses it.
+    let refused = DracoPrimitiveEncoding::encode(&splat_geometry(), &CompressionOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("allow_points"),
+        "the refusal should say what unlocks it, got: {refused}"
+    );
+
+    let options = CompressionOptions {
+        allow_points: true,
+        quantization: QuantizationBits {
+            position: Some(14),
+            generic: Some(10),
+            ..QuantizationBits::NONE
+        },
+        ..CompressionOptions::default()
+    };
+    let encoded = DracoPrimitiveEncoding::encode(&splat_geometry(), &options).unwrap();
+    assert!(encoded.index_count() == 0, "a point cloud has no indices");
+    let extension = encoded.extension(0).to_json();
+    assert_eq!(
+        extension["attributes"]
+            .as_object()
+            .map(|object| object.len()),
+        Some(6)
+    );
+    let decoded = encoded.decoded().unwrap();
+    assert_eq!(decoded.mode(), PrimitiveMode::Points);
+    assert!(decoded.indices().is_none());
+    assert_eq!(decoded.attributes().len(), 6);
 }

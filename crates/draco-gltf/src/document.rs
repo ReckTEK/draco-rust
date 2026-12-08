@@ -11,6 +11,9 @@ use crate::json::{JsonArray, JsonItems, JsonObject, JsonRef, Tape, Value};
 
 use crate::{Error, Result};
 
+#[cfg(feature = "strict-validation")]
+mod validation;
+
 macro_rules! index {
     ($name:ident) => {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,7 +54,9 @@ pub enum ValidationProfile {
     Gltf21Draft,
 }
 
-/// Core accessor component type definitions, including the glTF 2.1 draft.
+/// Accessor storage types recognized by the data model.
+///
+/// The selected validation profile determines which types are in scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComponentType {
     /// Signed 8-bit integer.
@@ -68,13 +73,13 @@ pub enum ComponentType {
     F32 = 5126,
     /// Signed 32-bit integer.
     I32 = 5124,
-    /// 16-bit floating-point value from the draft profile.
+    /// 16-bit floating-point value.
     F16 = 5131,
-    /// 64-bit floating-point value from the draft profile.
+    /// 64-bit floating-point value.
     F64 = 5130,
-    /// Signed 64-bit integer from the draft profile.
+    /// Signed 64-bit integer.
     I64 = 5134,
-    /// Unsigned 64-bit integer from the draft profile.
+    /// Unsigned 64-bit integer.
     U64 = 5135,
 }
 
@@ -268,7 +273,7 @@ impl Document {
     /// Performs basic structural checks, plus strict graph checks when enabled.
     ///
     /// Enable the `strict-validation` feature to additionally check core
-    /// references, node trees, and finite ordered `POSITION` bounds. Compact
+    /// references, attribute formats, node trees, and finite ordered `POSITION` bounds. Compact
     /// readers retain local bounds checks while materializing individual data.
     pub fn validate(&self, profile: ValidationProfile) -> Result<()> {
         let root = self.as_json();
@@ -281,18 +286,36 @@ impl Document {
             .ok_or_else(|| {
                 Error::Validation(vec!["asset.version is missing or not a string".into()])
             })?;
+        let parsed = parse_asset_version(version).ok_or_else(|| {
+            Error::Validation(vec![format!("asset.version {version:?} is invalid")])
+        })?;
         match profile {
-            ValidationProfile::Gltf20 if !version.starts_with("2.0") => {
+            ValidationProfile::Gltf20 if parsed != (2, 0) => {
                 return Err(Error::Validation(vec![format!(
                     "asset.version {version:?} is not glTF 2.0"
                 )]))
             }
-            ValidationProfile::Gltf21Draft if !version.starts_with("2.") => {
+            ValidationProfile::Gltf21Draft if parsed.0 != 2 => {
                 return Err(Error::Validation(vec![format!(
                     "asset.version {version:?} is not glTF 2.x"
                 )]))
             }
             _ => {}
+        }
+        if let Some(minimum) = asset.get("minVersion") {
+            let minimum = minimum
+                .as_str()
+                .and_then(parse_asset_version)
+                .ok_or_else(|| Error::Validation(vec!["asset.minVersion is invalid".into()]))?;
+            let supported = match profile {
+                ValidationProfile::Gltf20 => (2, 0),
+                ValidationProfile::Gltf21Draft => (2, 1),
+            };
+            if minimum > parsed || minimum > supported {
+                return Err(Error::Validation(vec![
+                    "asset.minVersion exceeds the asset version or selected profile".into(),
+                ]));
+            }
         }
         for name in [
             "accessors",
@@ -333,7 +356,7 @@ impl Document {
             ]));
         }
         #[cfg(feature = "strict-validation")]
-        validate_references(root, profile)?;
+        validation::validate_references(root, profile)?;
         Ok(())
     }
 
@@ -504,880 +527,19 @@ impl Document {
     }
 }
 
-#[cfg(feature = "strict-validation")]
-fn validate_references(root: JsonRef<'_>, profile: ValidationProfile) -> Result<()> {
-    // Every reference is checked against the length of the root array it
-    // points into, and a document makes thousands of references into a dozen
-    // arrays, so the lengths are taken once. The first member of a name is
-    // the one counted, as a lookup by name would find.
-    let lengths: Vec<(&str, usize)> = root
-        .as_object()
-        .unwrap_or_default()
-        .iter()
-        .map(|(name, value)| (name, value.as_array().map_or(0, JsonArray::len)))
-        .collect();
-    let len = |name: &str| -> usize {
-        lengths
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map_or(0, |(_, len)| *len)
-    };
-    let check = |value: JsonRef<'_>, field: &str, target: &str| -> Result<()> {
-        if let Some(raw) = value.get(field) {
-            let index = raw
-                .as_u64()
-                .ok_or_else(|| Error::Validation(vec![format!("{field} is not an index")]))?;
-            let index = usize::try_from(index).map_err(|_| {
-                Error::Validation(vec![format!("{field} does not fit the platform index")])
-            })?;
-            if index >= len(target) {
-                return Err(Error::Validation(vec![format!(
-                    "{field} references missing {target}[{index}]"
-                )]));
-            }
-        }
-        Ok(())
-    };
-    let required_index = |value: JsonRef<'_>, field: &str, target: &str| -> Result<()> {
-        if value.get(field).is_none() {
-            return Err(Error::Validation(vec![format!("{field} is missing")]));
-        }
-        check(value, field, target)
-    };
-    for view in root
-        .get("bufferViews")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        check(view, "buffer", "buffers")?;
-    }
-    for accessor in root
-        .get("accessors")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        check(accessor, "bufferView", "bufferViews")?;
-        let component = accessor
-            .get("componentType")
-            .and_then(JsonRef::as_u64)
-            .ok_or_else(|| Error::Validation(vec!["accessor componentType is missing".into()]))?;
-        let component = ComponentType::from_gltf(component).ok_or_else(|| {
-            Error::Validation(vec![format!(
-                "unsupported accessor componentType {component}"
-            )])
-        })?;
-        if profile == ValidationProfile::Gltf20
-            && !matches!(
-                component,
-                ComponentType::I8
-                    | ComponentType::U8
-                    | ComponentType::I16
-                    | ComponentType::U16
-                    | ComponentType::U32
-                    | ComponentType::F32
-            )
+fn parse_asset_version(value: &str) -> Option<(u32, u32)> {
+    fn part(value: &str) -> Option<u32> {
+        if value.is_empty()
+            || value.len() > 9
+            || value.len() > 1 && value.starts_with('0')
+            || !value.bytes().all(|byte| byte.is_ascii_digit())
         {
-            return Err(Error::Validation(vec![format!(
-                "accessor componentType {component:?} requires the glTF 2.1 draft profile"
-            )]));
+            return None;
         }
-        let kind = accessor
-            .get("type")
-            .and_then(JsonRef::as_str)
-            .ok_or_else(|| Error::Validation(vec!["accessor type is missing".into()]))?;
-        if !matches!(
-            kind,
-            "SCALAR" | "VEC2" | "VEC3" | "VEC4" | "MAT2" | "MAT3" | "MAT4"
-        ) {
-            return Err(Error::Validation(vec![format!(
-                "unsupported accessor type {kind:?}"
-            )]));
-        }
-        if accessor.get("count").and_then(JsonRef::as_u64).is_none() {
-            return Err(Error::Validation(vec![
-                "accessor count is missing or invalid".into(),
-            ]));
-        }
+        value.parse().ok()
     }
-    for image in root
-        .get("images")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        check(image, "bufferView", "bufferViews")?;
-    }
-    if let Some(asset) = root.get("asset") {
-        check(asset, "thumbnail", "images")?;
-    }
-    for file in root
-        .get("files")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        if file.get("mimeType").and_then(JsonRef::as_str).is_none() {
-            return Err(Error::Validation(vec![
-                "file mimeType is missing or not a string".into(),
-            ]));
-        }
-        let has_uri = match file.get("uri") {
-            Some(value) if value.as_str().is_some() => true,
-            Some(_) => {
-                return Err(Error::Validation(vec!["file uri is not a string".into()]));
-            }
-            None => false,
-        };
-        let has_buffer_view = match file.get("bufferView") {
-            Some(value) if value.as_u64().is_some() => {
-                check(file, "bufferView", "bufferViews")?;
-                true
-            }
-            Some(_) => {
-                return Err(Error::Validation(vec![
-                    "file bufferView is not an index".into()
-                ]));
-            }
-            None => false,
-        };
-        if has_uri == has_buffer_view {
-            return Err(Error::Validation(vec![
-                "file must contain exactly one of uri or bufferView".into(),
-            ]));
-        }
-        if let Some(aliases) = file.get("aliases") {
-            let aliases = aliases
-                .as_array()
-                .ok_or_else(|| Error::Validation(vec!["file aliases is not an array".into()]))?;
-            for entry in aliases {
-                if entry.get("alias").and_then(JsonRef::as_str).is_none() {
-                    return Err(Error::Validation(vec![
-                        "file alias is missing or not a string".into(),
-                    ]));
-                }
-                if entry.get("file").and_then(JsonRef::as_u64).is_none() {
-                    return Err(Error::Validation(vec![
-                        "file alias target is missing or not an index".into(),
-                    ]));
-                }
-                check(entry, "file", "files")?;
-            }
-        }
-    }
-    for asset in root
-        .get("externalAssets")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        if asset.get("file").and_then(JsonRef::as_u64).is_none() {
-            return Err(Error::Validation(vec![
-                "external asset file is missing or not an index".into(),
-            ]));
-        }
-        check(asset, "file", "files")?;
-    }
-    for texture in root
-        .get("textures")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        check(texture, "sampler", "samplers")?;
-        check(texture, "source", "images")?;
-    }
-    for mesh in root
-        .get("meshes")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        for primitive in mesh
-            .get("primitives")
-            .and_then(JsonRef::as_array)
-            .unwrap_or_default()
-        {
-            check(primitive, "indices", "accessors")?;
-            check(primitive, "material", "materials")?;
-            if let Some(attributes) = primitive.get("attributes").and_then(JsonRef::as_object) {
-                for (semantic, index) in attributes {
-                    let index = index.as_u64().ok_or_else(|| {
-                        Error::Validation(vec![format!(
-                            "attribute {semantic} is not an accessor index"
-                        )])
-                    })?;
-                    if usize::try_from(index)
-                        .ok()
-                        .is_none_or(|index| index >= len("accessors"))
-                    {
-                        return Err(Error::Validation(vec![format!(
-                            "attribute {semantic} references missing accessors[{index}]"
-                        )]));
-                    }
-                    if semantic == "POSITION" {
-                        validate_position_accessor(
-                            root,
-                            usize::try_from(index).expect("accessor index was range checked"),
-                        )?;
-                    }
-                }
-            }
-        }
-    }
-    for (node_index, node) in root
-        .get("nodes")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-    {
-        for field in ["camera", "mesh", "skin"] {
-            let target = match field {
-                "camera" => "cameras",
-                "mesh" => "meshes",
-                _ => "skins",
-            };
-            check(node, field, target)?;
-        }
-        check(node, "externalAsset", "externalAssets")?;
-        if let Some(volume) = node.get("boundingVolume") {
-            if !volume.is_object() {
-                return Err(Error::Validation(vec![
-                    "node boundingVolume is not an object".into(),
-                ]));
-            }
-            if volume.get("shape").and_then(JsonRef::as_u64).is_none() {
-                return Err(Error::Validation(vec![
-                    "node boundingVolume shape is missing or not an index".into(),
-                ]));
-            }
-            check(volume, "shape", "shapes")?;
-            validate_bounding_volume_transform(node_index, volume)?;
-        }
-        if let Some(children) = node.get("children").and_then(JsonRef::as_array) {
-            for child in children {
-                if child.as_u64().is_none_or(|index| {
-                    usize::try_from(index)
-                        .ok()
-                        .is_none_or(|index| index >= len("nodes"))
-                }) {
-                    return Err(Error::Validation(vec![
-                        "node child references a missing node".into(),
-                    ]));
-                }
-            }
-        }
-    }
-    for scene in root
-        .get("scenes")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        if let Some(nodes) = scene.get("nodes").and_then(JsonRef::as_array) {
-            for node in nodes {
-                if node.as_u64().is_none_or(|index| {
-                    usize::try_from(index)
-                        .ok()
-                        .is_none_or(|index| index >= len("nodes"))
-                }) {
-                    return Err(Error::Validation(vec![
-                        "scene references a missing node".into()
-                    ]));
-                }
-            }
-        }
-    }
-    validate_node_hierarchy(root)?;
-    check(root, "scene", "scenes")?;
-    for skin in root
-        .get("skins")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        check(skin, "inverseBindMatrices", "accessors")?;
-        check(skin, "skeleton", "nodes")?;
-        if let Some(joints) = skin.get("joints").and_then(JsonRef::as_array) {
-            for joint in joints {
-                if joint.as_u64().is_none_or(|index| {
-                    usize::try_from(index)
-                        .ok()
-                        .is_none_or(|index| index >= len("nodes"))
-                }) {
-                    return Err(Error::Validation(vec![
-                        "skin references a missing joint node".into(),
-                    ]));
-                }
-            }
-        }
-    }
-    for mesh in root
-        .get("meshes")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        for primitive in mesh
-            .get("primitives")
-            .and_then(JsonRef::as_array)
-            .unwrap_or_default()
-        {
-            for target in primitive
-                .get("targets")
-                .and_then(JsonRef::as_array)
-                .unwrap_or_default()
-            {
-                if let Some(attributes) = target.as_object() {
-                    for (semantic, index) in attributes {
-                        if index.as_u64().is_none_or(|index| {
-                            usize::try_from(index)
-                                .ok()
-                                .is_none_or(|index| index >= len("accessors"))
-                        }) {
-                            return Err(Error::Validation(vec![format!(
-                                "morph target attribute {semantic} references a missing accessor"
-                            )]));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for animation in root
-        .get("animations")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        let samplers = animation
-            .get("samplers")
-            .and_then(JsonRef::as_array)
-            .unwrap_or_default();
-        for sampler in samplers {
-            required_index(sampler, "input", "accessors")?;
-            required_index(sampler, "output", "accessors")?;
-            if let Some(interpolation) = sampler.get("interpolation").and_then(JsonRef::as_str) {
-                if !matches!(interpolation, "LINEAR" | "STEP" | "CUBICSPLINE") {
-                    return Err(Error::Validation(vec![format!(
-                        "animation sampler interpolation {interpolation:?} is invalid"
-                    )]));
-                }
-            }
-        }
-        for channel in animation
-            .get("channels")
-            .and_then(JsonRef::as_array)
-            .unwrap_or_default()
-        {
-            let sampler = channel.get("sampler").and_then(JsonRef::as_u64);
-            if sampler.is_none_or(|index| {
-                usize::try_from(index)
-                    .ok()
-                    .is_none_or(|index| index >= samplers.len())
-            }) {
-                return Err(Error::Validation(vec![
-                    "animation channel references a missing sampler".into(),
-                ]));
-            }
-            if let Some(target) = channel.get("target") {
-                check(target, "node", "nodes")?;
-                let path = target
-                    .get("path")
-                    .and_then(JsonRef::as_str)
-                    .ok_or_else(|| {
-                        Error::Validation(vec!["animation channel target path is missing".into()])
-                    })?;
-                // `pointer` is the path KHR_animation_pointer defines, and it
-                // targets a JSON pointer rather than a node, which is why the
-                // node index is absent on such a channel. The extension is
-                // ratified, so a file using it is valid whether or not a
-                // reader animates it: rejecting the document would lose the
-                // geometry over an animation the reader was free to skip.
-                let pointed = path == "pointer"
-                    && target
-                        .get("extensions")
-                        .and_then(|extensions| extensions.get("KHR_animation_pointer"))
-                        .is_some();
-                if !pointed && !matches!(path, "translation" | "rotation" | "scale" | "weights") {
-                    return Err(Error::Validation(vec![format!(
-                        "animation channel target path {path:?} is invalid"
-                    )]));
-                }
-            } else {
-                return Err(Error::Validation(vec![
-                    "animation channel target is missing".into(),
-                ]));
-            }
-        }
-    }
-    validate_draco_extension(root, &check)?;
-    if profile == ValidationProfile::Gltf21Draft {
-        validate_shapes(root)?;
-        validate_uids(root)?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "strict-validation")]
-fn validate_position_accessor(root: JsonRef<'_>, index: usize) -> Result<()> {
-    let accessor = root
-        .get("accessors")
-        .and_then(JsonRef::as_array)
-        .and_then(|accessors| accessors.get(index))
-        .ok_or_else(|| Error::Validation(vec![format!("POSITION accessor {index} is missing")]))?;
-    if accessor.get("type").and_then(JsonRef::as_str) != Some("VEC3") {
-        return Err(Error::Validation(vec![format!(
-            "POSITION accessor {index} must have type VEC3"
-        )]));
-    }
-
-    let mut bounds = Vec::with_capacity(2);
-    for field in ["min", "max"] {
-        let values = accessor
-            .get(field)
-            .and_then(JsonRef::as_array)
-            .filter(|values| values.len() == 3)
-            .ok_or_else(|| {
-                Error::Validation(vec![format!(
-                    "POSITION accessor {index} must define three-component {field} bounds"
-                )])
-            })?;
-        let values = values
-            .iter()
-            .map(|value| value.as_f64().filter(|value| value.is_finite()))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                Error::Validation(vec![format!(
-                    "POSITION accessor {index} {field} bounds must be finite numbers"
-                )])
-            })?;
-        bounds.push(values);
-    }
-    if bounds[0].iter().zip(&bounds[1]).any(|(min, max)| min > max) {
-        return Err(Error::Validation(vec![format!(
-            "POSITION accessor {index} min bounds exceed max bounds"
-        )]));
-    }
-    Ok(())
-}
-
-#[cfg(feature = "strict-validation")]
-fn validate_node_hierarchy(root: JsonRef<'_>) -> Result<()> {
-    let nodes = root
-        .get("nodes")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default();
-    let mut parents = vec![None; nodes.len()];
-    let mut edges = vec![Vec::new(); nodes.len()];
-
-    for (parent, node) in nodes.iter().enumerate() {
-        for child in node
-            .get("children")
-            .and_then(JsonRef::as_array)
-            .unwrap_or_default()
-        {
-            let child = child
-                .as_u64()
-                .and_then(|value| usize::try_from(value).ok())
-                .filter(|child| *child < nodes.len())
-                .ok_or_else(|| {
-                    Error::Validation(vec!["node child references a missing node".into()])
-                })?;
-            if let Some(existing) = parents[child] {
-                let message = if existing == parent {
-                    format!("nodes[{parent}] lists child nodes[{child}] more than once")
-                } else {
-                    format!(
-                        "nodes[{child}] has multiple parents: nodes[{existing}] and nodes[{parent}]"
-                    )
-                };
-                return Err(Error::Validation(vec![message]));
-            }
-            parents[child] = Some(parent);
-            edges[parent].push(child);
-        }
-    }
-
-    // Iterative depth-first traversal avoids consuming the call stack on large
-    // scenes while still detecting back edges in disconnected node trees.
-    let mut state = vec![0u8; nodes.len()];
-    for start in 0..nodes.len() {
-        if state[start] != 0 {
-            continue;
-        }
-        state[start] = 1;
-        let mut stack = vec![(start, 0usize)];
-        while let Some((node, next_child)) = stack.last_mut() {
-            if *next_child == edges[*node].len() {
-                state[*node] = 2;
-                stack.pop();
-                continue;
-            }
-            let child = edges[*node][*next_child];
-            *next_child += 1;
-            match state[child] {
-                0 => {
-                    state[child] = 1;
-                    stack.push((child, 0));
-                }
-                1 => {
-                    return Err(Error::Validation(vec![format!(
-                        "node hierarchy contains a cycle through nodes[{child}]"
-                    )]))
-                }
-                _ => {}
-            }
-        }
-    }
-
-    for (scene_index, scene) in root
-        .get("scenes")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-    {
-        for root_node in scene
-            .get("nodes")
-            .and_then(JsonRef::as_array)
-            .unwrap_or_default()
-        {
-            let root_node = root_node
-                .as_u64()
-                .and_then(|value| usize::try_from(value).ok())
-                .filter(|node| *node < nodes.len())
-                .ok_or_else(|| Error::Validation(vec!["scene references a missing node".into()]))?;
-            if let Some(parent) = parents[root_node] {
-                return Err(Error::Validation(vec![format!(
-                    "scenes[{scene_index}] uses nodes[{root_node}] as a root, but it is a child of nodes[{parent}]"
-                )]));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "strict-validation")]
-fn validate_draco_extension(
-    root: JsonRef<'_>,
-    check: &impl Fn(JsonRef<'_>, &str, &str) -> Result<()>,
-) -> Result<()> {
-    const NAME: &str = crate::KHR_DRACO_MESH_COMPRESSION;
-    let listed = |field: &str| {
-        root.get(field)
-            .and_then(JsonRef::as_array)
-            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(NAME)))
-    };
-    let required = listed("extensionsRequired");
-    let used = std::cell::OnceCell::new();
-    let accessors = root
-        .get("accessors")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default();
-    for mesh in root
-        .get("meshes")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-    {
-        for primitive in mesh
-            .get("primitives")
-            .and_then(JsonRef::as_array)
-            .unwrap_or_default()
-        {
-            let Some(extension) = primitive
-                .get("extensions")
-                .and_then(|value| value.get(NAME))
-            else {
-                continue;
-            };
-            if !*used.get_or_init(|| listed("extensionsUsed")) {
-                return Err(Error::Validation(vec![
-                    "KHR_draco_mesh_compression is missing from extensionsUsed".into(),
-                ]));
-            }
-            let mode = primitive.get("mode").and_then(JsonRef::as_u64).unwrap_or(4);
-            if !matches!(mode, 4 | 5) {
-                return Err(Error::Validation(vec![
-                    "KHR_draco_mesh_compression requires TRIANGLES or TRIANGLE_STRIP".into(),
-                ]));
-            }
-            check(extension, "bufferView", "bufferViews")?;
-            let attributes = extension
-                .get("attributes")
-                .and_then(JsonRef::as_object)
-                .ok_or_else(|| {
-                    Error::Validation(vec!["Draco extension attributes is not an object".into()])
-                })?;
-            let primitive_attributes = primitive
-                .get("attributes")
-                .and_then(JsonRef::as_object)
-                .ok_or_else(|| {
-                    Error::Validation(vec!["Draco primitive attributes is not an object".into()])
-                })?;
-            let mut unique_ids = std::collections::BTreeSet::new();
-            for (semantic, unique_id) in attributes {
-                let unique_id = unique_id
-                    .as_u64()
-                    .and_then(|value| u32::try_from(value).ok())
-                    .ok_or_else(|| {
-                        Error::Validation(vec![format!(
-                            "Draco attribute {semantic:?} unique id is not a u32"
-                        )])
-                    })?;
-                if !unique_ids.insert(unique_id) {
-                    return Err(Error::Validation(vec![format!(
-                        "Draco unique id {unique_id} is mapped more than once"
-                    )]));
-                }
-                if primitive_attributes
-                    .iter()
-                    .all(|(name, _)| name != semantic)
-                {
-                    return Err(Error::Validation(vec![format!(
-                        "Draco attribute {semantic:?} is absent from primitive attributes"
-                    )]));
-                }
-            }
-            if required {
-                for (semantic, _) in attributes {
-                    let accessor = primitive_attributes
-                        .iter()
-                        .find(|(name, _)| *name == semantic)
-                        .and_then(|(_, value)| value.as_u64())
-                        .and_then(|value| usize::try_from(value).ok())
-                        .and_then(|index| accessors.get(index))
-                        .ok_or_else(|| {
-                            Error::Validation(vec!["Draco accessor is invalid".into()])
-                        })?;
-                    if accessor.get("bufferView").is_some() || accessor.get("sparse").is_some() {
-                        return Err(Error::Validation(vec![
-                            "Draco-only accessor must not retain raw buffer data".into(),
-                        ]));
-                    }
-                }
-                if let Some(index) = primitive.get("indices") {
-                    let accessor = index
-                        .as_u64()
-                        .and_then(|value| usize::try_from(value).ok())
-                        .and_then(|index| accessors.get(index))
-                        .ok_or_else(|| {
-                            Error::Validation(vec!["Draco index accessor is invalid".into()])
-                        })?;
-                    if accessor.get("bufferView").is_some() || accessor.get("sparse").is_some() {
-                        return Err(Error::Validation(vec![
-                            "Draco-only index accessor must not retain raw buffer data".into(),
-                        ]));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "strict-validation")]
-const CORE_SHAPE_TYPES: [&str; 5] = ["box", "capsule", "cylinder", "plane", "sphere"];
-
-/// Checks each shape against the draft's schema and its rule against
-/// degenerate shapes. A core shape's own object is optional, and its
-/// parameters then take their defaults, which are valid.
-#[cfg(feature = "strict-validation")]
-fn validate_shapes(root: JsonRef<'_>) -> Result<()> {
-    for (index, shape) in root
-        .get("shapes")
-        .and_then(JsonRef::as_array)
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-    {
-        let kind = shape.get("type").and_then(JsonRef::as_str).ok_or_else(|| {
-            Error::Validation(vec!["shape type is missing or not a string".into()])
-        })?;
-        if !CORE_SHAPE_TYPES.contains(&kind) {
-            continue;
-        }
-        if let Some(other) = CORE_SHAPE_TYPES
-            .into_iter()
-            .find(|other| *other != kind && shape.get(other).is_some())
-        {
-            return Err(Error::Validation(vec![format!(
-                "shapes[{index}] is a {kind:?} and must not define a {other:?} object"
-            )]));
-        }
-        if let Some(definition) = shape.get(kind) {
-            validate_shape_parameters(index, kind, definition)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "strict-validation")]
-fn validate_shape_parameters(index: usize, kind: &str, definition: JsonRef<'_>) -> Result<()> {
-    let fail = |what: String| Error::Validation(vec![format!("shapes[{index}].{kind}: {what}")]);
-    if !definition.is_object() {
-        return Err(fail("is not an object".into()));
-    }
-    let number = |name: &str| -> Result<Option<f64>> {
-        definition
-            .get(name)
-            .map(|value| {
-                value
-                    .as_f64()
-                    .ok_or_else(|| fail(format!("{name} is not a number")))
-            })
-            .transpose()
-    };
-    let positive = |name: &str| -> Result<()> {
-        match number(name)? {
-            Some(value) if value <= 0.0 => Err(fail(format!("{name} must be greater than zero"))),
-            _ => Ok(()),
-        }
-    };
-    match kind {
-        "sphere" => positive("radius")?,
-        "box" => {
-            if let Some(size) = definition.get("size") {
-                let sizes = size
-                    .as_array()
-                    .filter(|sizes| sizes.len() == 3)
-                    .ok_or_else(|| fail("size is not an array of three numbers".into()))?;
-                for value in sizes {
-                    match value.as_f64() {
-                        Some(value) if value > 0.0 => {}
-                        _ => return Err(fail("every size must be a number above zero".into())),
-                    }
-                }
-            }
-        }
-        "plane" => {
-            positive("sizeX")?;
-            positive("sizeZ")?;
-        }
-        _ => {
-            positive("height")?;
-            let mut radii = [0.5f64; 2];
-            for (radius, name) in radii.iter_mut().zip(["radiusBottom", "radiusTop"]) {
-                if let Some(value) = number(name)? {
-                    if value < 0.0 {
-                        return Err(fail(format!("{name} must not be negative")));
-                    }
-                    *radius = value;
-                }
-            }
-            if radii == [0.0, 0.0] {
-                return Err(fail(
-                    "radiusTop and radiusBottom must not both be zero".into(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Checks the transform a bounding volume places its shape with.
-#[cfg(feature = "strict-validation")]
-fn validate_bounding_volume_transform(node: usize, volume: JsonRef<'_>) -> Result<()> {
-    for (name, length) in [("rotation", 4), ("scale", 3), ("translation", 3)] {
-        let Some(value) = volume.get(name) else {
-            continue;
-        };
-        let components = value
-            .as_array()
-            .filter(|components| components.len() == length)
-            .and_then(|components| {
-                components
-                    .iter()
-                    .map(JsonRef::as_f64)
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or_else(|| {
-                Error::Validation(vec![format!(
-                    "nodes[{node}].boundingVolume.{name} is not an array of {length} numbers"
-                )])
-            })?;
-        if name == "rotation" && components.iter().any(|value| value.abs() > 1.0) {
-            return Err(Error::Validation(vec![format!(
-                "nodes[{node}].boundingVolume.rotation is not a unit quaternion"
-            )]));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "strict-validation")]
-fn validate_uids(root: JsonRef<'_>) -> Result<()> {
-    use std::collections::BTreeMap;
-
-    const KINDS: [&str; 16] = [
-        "accessors",
-        "animations",
-        "buffers",
-        "bufferViews",
-        "cameras",
-        "externalAssets",
-        "files",
-        "images",
-        "materials",
-        "meshes",
-        "nodes",
-        "samplers",
-        "scenes",
-        "shapes",
-        "skins",
-        "textures",
-    ];
-    // Every object of every kind, in the order the checks report them.
-    let objects = || {
-        KINDS.into_iter().flat_map(|kind| {
-            root.get(kind)
-                .and_then(JsonRef::as_array)
-                .unwrap_or_default()
-                .iter()
-                .enumerate()
-                .map(move |(index, value)| ((kind, index), value))
-        })
-    };
-    // A place is kept as kind and index and spelled out only for a refusal:
-    // this runs on every read of a draft document, over every object it has,
-    // and almost none of them carry a UID.
-    let place = |(kind, index): (&str, usize)| format!("{kind}[{index}]");
-
-    let mut uids = BTreeMap::new();
-    for (location, value) in objects() {
-        if let Some(uid) = value.get("uid") {
-            let uid = uid.as_str().ok_or_else(|| {
-                Error::Validation(vec![format!("{}.uid is not a string", place(location))])
-            })?;
-            if let Some(previous) = uids.insert(uid, location) {
-                return Err(Error::Validation(vec![format!(
-                    "{}.uid duplicates {}.uid",
-                    place(location),
-                    place(previous)
-                )]));
-            }
-        }
-    }
-    if uids.is_empty() {
-        return Ok(());
-    }
-
-    // Several objects may share a name, so every holder is kept: a UID that
-    // equals the name of any other object is a conflict, not only of the last.
-    // Only names some UID equals can conflict, so only those are collected.
-    let mut names: BTreeMap<&str, Vec<(&str, usize)>> = BTreeMap::new();
-    for (location, value) in objects() {
-        if let Some(name) = value.get("name").and_then(JsonRef::as_str) {
-            if uids.contains_key(name) {
-                names.entry(name).or_default().push(location);
-            }
-        }
-    }
-    for (uid, location) in &uids {
-        if let Some(named) = names
-            .get(uid)
-            .and_then(|holders| holders.iter().find(|holder| *holder != location))
-        {
-            return Err(Error::Validation(vec![format!(
-                "{}.uid conflicts with {}.name",
-                place(*location),
-                place(*named)
-            )]));
-        }
-    }
-    Ok(())
+    let (major, minor) = value.split_once('.')?;
+    Some((part(major)?, part(minor)?))
 }
 
 /// Typed view of a root-level glTF object.

@@ -19,7 +19,7 @@ This project is independent and is not an official Google Draco release.
 
 ## Status
 
-Parity with C++ Draco 1.5.7 is byte-exact and mostly reached. The same mesh and
+Parity with C++ Draco 1.5.9 is byte-exact and mostly reached. The same mesh and
 options give the same bytes, and each implementation reads what the other
 writes. The deliberate exceptions are in
 [`COMPATIBILITY.md`](https://github.com/Filyus/draco-rust/blob/main/COMPATIBILITY.md).
@@ -71,21 +71,21 @@ For the detailed algorithm matrix, see
 
 ```toml
 [dependencies]
-draco-core = "2.3"
+draco-core = "2.5"
 ```
 
 Decoder-only builds:
 
 ```toml
 [dependencies]
-draco-core = { version = "2.3", default-features = false, features = ["decoder"] }
+draco-core = { version = "2.5", default-features = false, features = ["decoder"] }
 ```
 
 Encoder-only builds:
 
 ```toml
 [dependencies]
-draco-core = { version = "2.3", default-features = false, features = ["encoder"] }
+draco-core = { version = "2.5", default-features = false, features = ["encoder"] }
 ```
 
 ## Feature Flags

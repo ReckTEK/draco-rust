@@ -15,6 +15,7 @@ Complete API documentation for the draco-core crate.
 - [Encoding API](#encoding-api)
   - [MeshEncoder](#meshencoder)
   - [EncodedMeshInfo](#encodedmeshinfo)
+  - [EncodedSizeStats](#encodedsizestats)
   - [EncodedAttributeInfo](#encodedattributeinfo)
   - [PointCloudEncoder](#pointcloudencoder)
   - [EncodedPointCloudInfo](#encodedpointcloudinfo)
@@ -325,6 +326,7 @@ pub struct EncodedMeshInfo {
     pub num_encoded_faces: usize,
     pub num_encoded_points: usize,
     pub attributes: Vec<EncodedAttributeInfo>,
+    pub encode_stats: EncodedSizeStats,
 }
 ```
 
@@ -342,6 +344,45 @@ their own corner tables rather than the position's.
 
 The struct is `#[non_exhaustive]`: match it with `..` and construct it only
 through the encoder.
+
+---
+
+### EncodedSizeStats
+
+`EncodedSizeStats` is included in both `EncodedMeshInfo` and
+`EncodedPointCloudInfo`. It accounts for the bytes appended by that encode,
+including when the output buffer already contained data. The sections sum to
+`total_bytes`.
+
+```rust
+#[non_exhaustive]
+pub struct EncodedSizeStats {
+    pub total_bytes: usize,
+    pub header_and_metadata_bytes: usize,
+    pub connectivity_bytes: usize,
+    pub joint_portable_attributes_bytes: usize,
+    pub per_attribute_portable_bytes_exact: bool,
+    pub attributes: Vec<EncodedAttributeSizeStats>,
+}
+
+#[non_exhaustive]
+pub struct EncodedAttributeSizeStats {
+    pub source_attribute_id: i32,
+    pub attribute_type: GeometryAttributeType,
+    pub unique_id: u32,
+    pub portable_attribute_bytes: usize,
+    pub transform_data_bytes: usize,
+}
+```
+
+`header_and_metadata_bytes` includes the Draco header, optional metadata,
+geometry and attribute metadata, and encoder descriptors. Mesh connectivity is
+reported separately. Sequential encoding attributes its portable payloads to
+each source attribute. Point-cloud KD-tree encoding reports its shared payload
+in `joint_portable_attributes_bytes` and sets
+`per_attribute_portable_bytes_exact` to `false`; transform parameters remain
+attributed to their source attributes. `total_attribute_bytes()` on an
+`EncodedAttributeSizeStats` adds that attribute's portable and transform bytes.
 
 ---
 
@@ -425,6 +466,7 @@ pub struct EncodedPointCloudInfo {
     pub speed: i32,
     pub num_encoded_points: usize,
     pub attributes: Vec<EncodedAttributeInfo>,
+    pub encode_stats: EncodedSizeStats,
 }
 ```
 
@@ -502,6 +544,13 @@ Common knobs: `get_encoding_speed`, `get_decoding_speed`, `get_speed`,
 
 CLI-equivalent convenience: `set_compression_level`, `get_compression_level`,
 `set_attribute_quantization`, and `get_attribute_quantization`.
+
+Explicit quantization: `set_attribute_explicit_quantization` accepts an
+attribute's bit count, origin, and range directly. For a shared 3D POSITION
+grid, `set_attribute_grid_quantization` computes the origin, range, and
+supported bit count from a positive grid spacing and the point cloud's bounds.
+Both methods write the same option keys; the grid helper refuses non-position,
+non-3D, non-`Float32`, empty, non-finite, or too-wide inputs.
 
 Point-cloud options upstream does not have: `set_prediction_search`,
 `prediction_search`, `set_spatial_point_order`, `spatial_point_order`,
@@ -685,7 +734,13 @@ println!("Faces: {}", mesh.num_faces());
 println!("Points: {}", mesh.num_points());
 ```
 
-**API Surface:** `new`, `decode`, and `set_threads` (with
+Before decoding, call `set_skip_attribute_transform(attribute_type)` to keep
+matching attributes in portable integer form. The decoded attribute's
+`PointAttribute::attribute_transform_data()` retains the parameters needed for
+a later inverse transform. Repeating an attribute type has no effect.
+
+**API Surface:** `new`, `decode`, `set_skip_attribute_transform`, and
+`set_threads` (with
 `point_cloud_decode`), which caps the threads of a point-cloud stream read
 through the mesh decoder as `PointCloudDecoder::set_threads` does.
 
@@ -707,7 +762,13 @@ let mut pc = PointCloud::new();
 decoder.decode(&mut buffer, &mut pc)?;
 ```
 
-**API Surface:** `new`, `decode`, `get_geometry_type`, and `set_threads`,
+Before decoding, call `set_skip_attribute_transform(attribute_type)` to keep
+matching attributes in portable integer form. The decoded attribute's
+`PointAttribute::attribute_transform_data()` retains the parameters needed for
+a later inverse transform. Repeating an attribute type has no effect.
+
+**API Surface:** `new`, `decode`, `get_geometry_type`,
+`set_skip_attribute_transform`, and `set_threads`,
 whose default `1` keeps the decode on the calling thread and whose `0` takes
 as many threads as the machine has up to sixteen.
 

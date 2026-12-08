@@ -1,11 +1,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::draco_types::DataType;
+use crate::geometry_attribute::GeometryAttributeType;
+use crate::geometry_indices::PointIndex;
+use crate::point_cloud::PointCloud;
+use crate::status::{DracoError, Status};
+
 /// Integer option bag used to configure Draco encoding.
 ///
 /// Options mirror the C++ Draco encoder style: global options apply to the
 /// whole geometry, while attribute options override a value for one attribute
-/// id and fall back to the global value when unset.
+/// id and fall back to the global value when unset. Integer options are the
+/// historical surface and carry every decision the codec itself makes; the
+/// float and float-vector options carry the explicit-quantization grid, which
+/// the C++ `DracoOptions` also keeps beside its integers.
 ///
 /// Common keys include `quantization_bits` (per-attribute precision),
 /// `encoding_speed`/`decoding_speed`, `encoding_method`, and
@@ -43,6 +52,10 @@ pub struct EncoderOptions {
 struct Inner {
     global_options: HashMap<String, i32>,
     attribute_options: HashMap<i32, HashMap<String, i32>>,
+    global_floats: HashMap<String, f32>,
+    attribute_floats: HashMap<i32, HashMap<String, f32>>,
+    global_float_vectors: HashMap<String, Vec<f32>>,
+    attribute_float_vectors: HashMap<i32, HashMap<String, Vec<f32>>>,
 }
 
 impl EncoderOptions {
@@ -415,6 +428,279 @@ impl EncoderOptions {
         // Falls back to the global value, as upstream does.
         self.get_global_int(key, default_val)
     }
+
+    /// Sets a global float option.
+    pub fn set_global_float(&mut self, key: &str, value: f32) {
+        Arc::make_mut(&mut self.inner)
+            .global_floats
+            .insert(key.to_string(), value);
+    }
+
+    /// Returns a global float option or the supplied default.
+    pub fn get_global_float(&self, key: &str, default_val: f32) -> f32 {
+        self.inner
+            .global_floats
+            .get(key)
+            .copied()
+            .unwrap_or(default_val)
+    }
+
+    /// Sets a global float-vector option.
+    pub fn set_global_floats(&mut self, key: &str, values: &[f32]) {
+        Arc::make_mut(&mut self.inner)
+            .global_float_vectors
+            .insert(key.to_string(), values.to_vec());
+    }
+
+    /// Returns a global float-vector option, or `None` when unset.
+    pub fn get_global_floats(&self, key: &str) -> Option<&[f32]> {
+        self.inner.global_float_vectors.get(key).map(Vec::as_slice)
+    }
+
+    /// Sets a float option for one attribute id.
+    ///
+    /// The float options exist for the explicit-quantization grid, which the
+    /// C++ `DracoOptions` stores beside its integers
+    /// (`SetAttributeFloat`/`SetAttributeVector`), and they fall back the same
+    /// way the integer ones do: per-attribute first, then global.
+    pub fn set_attribute_float(&mut self, att_id: i32, key: &str, value: f32) {
+        Arc::make_mut(&mut self.inner)
+            .attribute_floats
+            .entry(att_id)
+            .or_default()
+            .insert(key.to_string(), value);
+    }
+
+    /// Returns an attribute float option, falling back to the global value.
+    pub fn get_attribute_float(&self, att_id: i32, key: &str, default_val: f32) -> f32 {
+        self.get_attribute_float_opt(att_id, key)
+            .unwrap_or(default_val)
+    }
+
+    /// Returns an attribute float option without a fallback, so a caller can
+    /// tell "unset" from "set to the default".
+    ///
+    /// Crate-internal: the encoder reads `quantization_range` through
+    /// [`get_attribute_float`](Self::get_attribute_float) with C++'s own
+    /// default of `1.0`; only the both-options-set check for the
+    /// explicit-quantization grid needs the `None`.
+    pub(crate) fn get_attribute_float_opt(&self, att_id: i32, key: &str) -> Option<f32> {
+        if let Some(opts) = self.inner.attribute_floats.get(&att_id) {
+            if let Some(val) = opts.get(key) {
+                return Some(*val);
+            }
+        }
+        self.inner.global_floats.get(key).copied()
+    }
+
+    /// Sets a float-vector option for one attribute id.
+    pub fn set_attribute_floats(&mut self, att_id: i32, key: &str, values: &[f32]) {
+        Arc::make_mut(&mut self.inner)
+            .attribute_float_vectors
+            .entry(att_id)
+            .or_default()
+            .insert(key.to_string(), values.to_vec());
+    }
+
+    /// Returns an attribute float-vector option, falling back to the global
+    /// value.
+    pub fn get_attribute_floats(&self, att_id: i32, key: &str) -> Option<&[f32]> {
+        if let Some(opts) = self.inner.attribute_float_vectors.get(&att_id) {
+            if let Some(values) = opts.get(key) {
+                return Some(values);
+            }
+        }
+        self.inner.global_float_vectors.get(key).map(Vec::as_slice)
+    }
+
+    /// Sets the explicit-quantization grid for one attribute id, as
+    /// `ExpertEncoder::SetAttributeExplicitQuantization` does.
+    ///
+    /// The three options land under the same keys C++ writes --
+    /// `"quantization_bits"`, `"quantization_origin"` and
+    /// `"quantization_range"` -- and reach the encoder through
+    /// [`get_attribute_int`](Self::get_attribute_int),
+    /// [`get_attribute_floats`](Self::get_attribute_floats) and
+    /// [`get_attribute_float`](Self::get_attribute_float). Every encoder that
+    /// quantizes a float attribute honours them; a grid is used only when both
+    /// `quantization_origin` and `quantization_range` are set, and
+    /// `compute_parameters` runs as before otherwise.
+    ///
+    /// `num_dims` is the grid's component count, as in C++, and the first
+    /// `num_dims` values of `origin` are stored; a slice shorter than that is
+    /// stored whole and refused at encode time against any attribute with more
+    /// components than it holds. The bitstream does not change shape either
+    /// way: `min_values` and `range` are written as always, the grid only
+    /// decides where the encoder takes them from.
+    pub fn set_attribute_explicit_quantization(
+        &mut self,
+        att_id: i32,
+        quantization_bits: i32,
+        num_dims: usize,
+        origin: &[f32],
+        range: f32,
+    ) {
+        self.set_attribute_int(att_id, "quantization_bits", quantization_bits);
+        let origin = origin.get(..num_dims).unwrap_or(origin);
+        self.set_attribute_floats(att_id, "quantization_origin", origin);
+        self.set_attribute_float(att_id, "quantization_range", range);
+    }
+
+    /// Sets an explicit three-dimensional POSITION grid from a uniform step.
+    ///
+    /// The grid origin is the grid vertex at or below each component's minimum
+    /// position. The bit count is the smallest supported count that covers the
+    /// largest component span, with one bit for a single grid vertex. The range
+    /// then spans `(2^bits - 1) * spacing`, so every component uses the same
+    /// spacing and grid origin across separate encodes.
+    ///
+    /// `spacing` must be finite and positive. The selected attribute must be a
+    /// non-empty, three-component, `Float32` POSITION attribute, and the grid
+    /// must fit in the transform's supported 1..=30 bits. Invalid values or a
+    /// malformed attribute return an error without changing these options.
+    ///
+    /// The bounds and grid vertices are calculated in `f64` from the exact
+    /// `f32` inputs. Draco stores the origin and range as `f32`, so each is
+    /// rounded by at most half an `f32` ULP; the decoded step uses that stored
+    /// range.
+    pub fn set_attribute_grid_quantization(
+        &mut self,
+        point_cloud: &PointCloud,
+        att_id: i32,
+        spacing: f32,
+    ) -> Status {
+        if !spacing.is_finite() || spacing <= 0.0 {
+            return Err(DracoError::invalid_parameter(format!(
+                "Grid quantization spacing must be finite and positive, got {spacing}"
+            )));
+        }
+
+        let attribute = point_cloud.try_attribute(att_id)?;
+        if attribute.attribute_type() != GeometryAttributeType::Position {
+            return Err(DracoError::invalid_parameter(
+                "Grid quantization is supported only for POSITION attributes",
+            ));
+        }
+        if attribute.num_components() != 3 {
+            return Err(DracoError::invalid_parameter(format!(
+                "Grid quantization requires three-component POSITION values, got {}",
+                attribute.num_components()
+            )));
+        }
+        if attribute.data_type() != DataType::Float32 {
+            return Err(DracoError::invalid_parameter(format!(
+                "Grid quantization requires Float32 POSITION values, got {:?}",
+                attribute.data_type()
+            )));
+        }
+        if point_cloud.num_points() == 0 {
+            return Err(DracoError::invalid_parameter(
+                "Grid quantization cannot use an empty point cloud",
+            ));
+        }
+
+        let stride = usize::try_from(attribute.byte_stride()).map_err(|_| {
+            DracoError::invalid_parameter("Grid quantization POSITION stride is invalid")
+        })?;
+        if stride < 3 * std::mem::size_of::<f32>() {
+            return Err(DracoError::invalid_parameter(
+                "Grid quantization POSITION values are shorter than three Float32 components",
+            ));
+        }
+
+        let spacing = f64::from(spacing);
+        let mut min_grid = [f64::INFINITY; 3];
+        let mut max_grid = [f64::NEG_INFINITY; 3];
+        let data = attribute.buffer().data();
+        for point in 0..point_cloud.num_points() {
+            let point_index = u32::try_from(point).map_err(|_| {
+                DracoError::invalid_parameter(
+                    "Grid quantization point count exceeds the supported index range",
+                )
+            })?;
+            let value_index = attribute.mapped_index(PointIndex(point_index)).0 as usize;
+            if value_index >= attribute.size() {
+                return Err(DracoError::invalid_parameter(format!(
+                    "Grid quantization POSITION point {point} has no attribute value"
+                )));
+            }
+            let value_start = value_index.checked_mul(stride).ok_or_else(|| {
+                DracoError::invalid_parameter("Grid quantization POSITION offset overflow")
+            })?;
+
+            for component in 0..3 {
+                let start = value_start
+                    .checked_add(component * std::mem::size_of::<f32>())
+                    .ok_or_else(|| {
+                        DracoError::invalid_parameter("Grid quantization POSITION offset overflow")
+                    })?;
+                let end = start
+                    .checked_add(std::mem::size_of::<f32>())
+                    .ok_or_else(|| {
+                        DracoError::invalid_parameter("Grid quantization POSITION offset overflow")
+                    })?;
+                let bytes = data.get(start..end).ok_or_else(|| {
+                    DracoError::invalid_parameter(format!(
+                        "Grid quantization POSITION value {value_index} is truncated"
+                    ))
+                })?;
+                let value = f32::from_le_bytes(bytes.try_into().map_err(|_| {
+                    DracoError::invalid_parameter("Grid quantization POSITION value is invalid")
+                })?);
+                if !value.is_finite() {
+                    return Err(DracoError::invalid_parameter(format!(
+                        "Grid quantization POSITION point {point} component {component} is not finite"
+                    )));
+                }
+
+                // Inputs are f32, so widening them before division preserves
+                // their exact values while avoiding an extra f32 rounding at
+                // grid boundaries.
+                let grid_position = f64::from(value) / spacing;
+                let floor = grid_position.floor();
+                let ceil = grid_position.ceil();
+                min_grid[component] = min_grid[component].min(floor);
+                max_grid[component] = max_grid[component].max(ceil);
+            }
+        }
+
+        let max_intervals = ((1u64 << 30) - 1) as f64;
+        let mut origin = [0.0f32; 3];
+        let mut needed_intervals = 0u64;
+        for component in 0..3 {
+            let intervals = max_grid[component] - min_grid[component];
+            if !intervals.is_finite() || intervals < 0.0 || intervals > max_intervals {
+                return Err(DracoError::invalid_parameter(format!(
+                    "Grid quantization needs {intervals} intervals on POSITION component {component}; the maximum is {}",
+                    max_intervals as u64
+                )));
+            }
+            needed_intervals = needed_intervals.max(intervals as u64);
+
+            let origin_value = min_grid[component] * spacing;
+            let narrowed_origin = origin_value as f32;
+            if !origin_value.is_finite() || !narrowed_origin.is_finite() {
+                return Err(DracoError::invalid_parameter(format!(
+                    "Grid quantization origin on POSITION component {component} is not representable as Float32"
+                )));
+            }
+            origin[component] = narrowed_origin;
+        }
+
+        let num_grid_values = needed_intervals + 1;
+        let bits = (u64::BITS - (num_grid_values - 1).leading_zeros()).max(1) as i32;
+        let max_quantized_value = (1u64 << bits) - 1;
+        let range_value = max_quantized_value as f64 * spacing;
+        let range = range_value as f32;
+        if !range_value.is_finite() || !range.is_finite() || range <= 0.0 {
+            return Err(DracoError::invalid_parameter(
+                "Grid quantization range is not representable as a positive Float32",
+            ));
+        }
+
+        self.set_attribute_explicit_quantization(att_id, bits, 3, &origin, range);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -487,5 +773,213 @@ mod tests {
         // Unset attributes fall back to the global value, same as
         // `get_attribute_int` -- there is none here, so -1.
         assert_eq!(options.get_attribute_quantization(2), -1);
+    }
+
+    #[test]
+    fn float_options_fall_back_attribute_to_global() {
+        let mut options = EncoderOptions::new();
+        assert_eq!(
+            options.get_attribute_float(0, "quantization_range", 1.0),
+            1.0
+        );
+        assert!(options
+            .get_attribute_float_opt(0, "quantization_range")
+            .is_none());
+        assert!(options
+            .get_attribute_floats(0, "quantization_origin")
+            .is_none());
+
+        options.set_global_float("quantization_range", 4.0);
+        assert_eq!(
+            options.get_attribute_float(0, "quantization_range", 1.0),
+            4.0
+        );
+        assert_eq!(
+            options.get_attribute_float_opt(0, "quantization_range"),
+            Some(4.0)
+        );
+
+        options.set_attribute_float(0, "quantization_range", 2.5);
+        assert_eq!(
+            options.get_attribute_float(0, "quantization_range", 1.0),
+            2.5
+        );
+        // Another attribute still sees the global value.
+        assert_eq!(
+            options.get_attribute_float(1, "quantization_range", 1.0),
+            4.0
+        );
+    }
+
+    #[test]
+    fn float_vectors_fall_back_attribute_to_global() {
+        let mut options = EncoderOptions::new();
+        options.set_global_floats("quantization_origin", &[1.0, 2.0]);
+        assert_eq!(
+            options.get_attribute_floats(0, "quantization_origin"),
+            Some(&[1.0, 2.0][..])
+        );
+
+        options.set_attribute_floats(0, "quantization_origin", &[7.0]);
+        assert_eq!(
+            options.get_attribute_floats(0, "quantization_origin"),
+            Some(&[7.0][..])
+        );
+        assert_eq!(
+            options.get_attribute_floats(1, "quantization_origin"),
+            Some(&[1.0, 2.0][..])
+        );
+    }
+
+    /// The helper writes the three keys C++ writes, and the grid it leaves
+    /// behind is what the encoders read back.
+    #[test]
+    fn set_attribute_explicit_quantization_writes_the_cpp_keys() {
+        let mut options = EncoderOptions::new();
+        options.set_attribute_explicit_quantization(2, 12, 3, &[1.0, -2.0, 5.0], 10.0);
+
+        assert_eq!(options.get_attribute_quantization(2), 12);
+        assert_eq!(
+            options.get_attribute_floats(2, "quantization_origin"),
+            Some(&[1.0, -2.0, 5.0][..])
+        );
+        assert_eq!(
+            options.get_attribute_float_opt(2, "quantization_range"),
+            Some(10.0)
+        );
+    }
+
+    /// `num_dims` truncates the origin from the front, as C++'s
+    /// `SetAttributeVector(name, num_dims, origin)` copies `num_dims` values.
+    #[test]
+    fn set_attribute_explicit_quantization_takes_num_dims_values() {
+        let mut options = EncoderOptions::new();
+        options.set_attribute_explicit_quantization(0, 10, 2, &[1.0, 2.0, 3.0], 8.0);
+        assert_eq!(
+            options.get_attribute_floats(0, "quantization_origin"),
+            Some(&[1.0, 2.0][..])
+        );
+    }
+
+    /// A clone shares the float maps the way it shares the integer ones: until
+    /// one side writes.
+    #[test]
+    fn a_clone_shares_the_float_maps_until_one_side_writes() {
+        let mut options = EncoderOptions::new();
+        options.set_attribute_explicit_quantization(0, 14, 3, &[0.0, 0.0, 0.0], 1.0);
+        let mut cloned = options.clone();
+        assert!(Arc::ptr_eq(&options.inner, &cloned.inner));
+
+        cloned.set_attribute_float(0, "quantization_range", 2.0);
+        assert!(!Arc::ptr_eq(&options.inner, &cloned.inner));
+        assert_eq!(
+            options.get_attribute_float_opt(0, "quantization_range"),
+            Some(1.0)
+        );
+        assert_eq!(
+            cloned.get_attribute_float_opt(0, "quantization_range"),
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn set_attribute_grid_quantization_computes_origin_bits_and_range() {
+        use crate::geometry_attribute::PointAttribute;
+
+        let mut cloud = PointCloud::new();
+        cloud.set_num_points(2);
+        let mut positions = PointAttribute::new();
+        positions.init(
+            GeometryAttributeType::Position,
+            3,
+            DataType::Float32,
+            false,
+            2,
+        );
+        positions.buffer_mut().update(
+            &[
+                0.25f32, -1.75, 2.0, // floor grid: (0, -4, 4), ceil: (1, -3, 4)
+                2.5, 0.5, 2.0, // floor grid: (5, 1, 4), ceil: (5, 1, 4)
+            ]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+            Some(0),
+        );
+        let att_id = cloud.add_attribute(positions);
+
+        let mut options = EncoderOptions::new();
+        options
+            .set_attribute_grid_quantization(&cloud, att_id, 0.5)
+            .expect("valid grid quantization");
+
+        // Spans: x = 5 - 0 = 5, y = 1 - (-4) = 5, z = 4 - 4 = 0 -> 6 grid values -> 3 bits (max 7).
+        assert_eq!(options.get_attribute_quantization(att_id), 3);
+        assert_eq!(
+            options.get_attribute_floats(att_id, "quantization_origin"),
+            Some(&[0.0, -2.0, 2.0][..])
+        );
+        assert_eq!(
+            options.get_attribute_float_opt(att_id, "quantization_range"),
+            Some(3.5)
+        );
+    }
+
+    #[test]
+    fn set_attribute_grid_quantization_rejects_invalid_inputs_without_mutating() {
+        use crate::geometry_attribute::PointAttribute;
+
+        let mut cloud = PointCloud::new();
+        cloud.set_num_points(1);
+        let mut positions = PointAttribute::new();
+        positions.init(
+            GeometryAttributeType::Position,
+            3,
+            DataType::Float32,
+            false,
+            1,
+        );
+        positions.buffer_mut().update(
+            &[1.0f32, 2.0, 3.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+            Some(0),
+        );
+        let pos_id = cloud.add_attribute(positions);
+
+        let mut options = EncoderOptions::new();
+        assert!(options
+            .set_attribute_grid_quantization(&cloud, pos_id, 0.0)
+            .is_err());
+        assert!(options
+            .set_attribute_grid_quantization(&cloud, pos_id, -1.0)
+            .is_err());
+        assert!(options
+            .set_attribute_grid_quantization(&cloud, pos_id, f32::NAN)
+            .is_err());
+        assert_eq!(options.get_attribute_quantization(pos_id), -1);
+        assert_eq!(
+            options.get_attribute_floats(pos_id, "quantization_origin"),
+            None
+        );
+        assert_eq!(
+            options.get_attribute_float_opt(pos_id, "quantization_range"),
+            None
+        );
+
+        // Single grid vertex uses 1 bit.
+        options
+            .set_attribute_grid_quantization(&cloud, pos_id, 1.0)
+            .expect("single vertex grid");
+        assert_eq!(options.get_attribute_quantization(pos_id), 1);
+        assert_eq!(
+            options.get_attribute_floats(pos_id, "quantization_origin"),
+            Some(&[1.0, 2.0, 3.0][..])
+        );
+        assert_eq!(
+            options.get_attribute_float_opt(pos_id, "quantization_range"),
+            Some(1.0)
+        );
     }
 }

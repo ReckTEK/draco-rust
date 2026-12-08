@@ -8,6 +8,57 @@ the crate follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Decode non-canonical octahedral transform id 2 using the bitstream-versioned
+  transform-data layout: v2.2 and later omit `center_value`, while older id 2
+  streams and canonicalized transform id 3 still carry it.
+- The octahedral encoding transform writes the same versioned layout, through a
+  new `set_bitstream_version`; id 2 is still selected only for the pre-1.2
+  bitstreams of `legacy_bitstream_encode`, which keep the center.
+
+## [2.5.1](https://github.com/Filyus/draco-rust/compare/draco-core-v2.5.0...draco-core-v2.5.1) - 2026-11-26
+
+### Core codec
+
+- **Avoid KD-tree bloat on high-dimensional point clouds.** Automatic
+  point-cloud method selection in `PointCloudEncoder` now caps KD-tree
+  selection at 12 total components across all attributes, falling back to
+  sequential encoding for wider clouds such as Gaussian splats where KD-tree's
+  shared bit depth inflates stream size. Standard clouds up to 12 components
+  keep the existing C++ parity default, and explicit
+  `EncoderOptions::set_encoding_method(1)` still forces KD-tree.
+
+## [2.5.0](https://github.com/Filyus/draco-rust/compare/draco-core-v2.4.0...draco-core-v2.5.0) - 2026-11-24
+
+### Added
+
+- **Keep quantized data for custom rendering.**
+  `MeshDecoder::set_skip_attribute_transform` and
+  `PointCloudDecoder::set_skip_attribute_transform` leave selected positions
+  or normals in integer form; `PointAttribute::attribute_transform_data()`
+  exposes the parameters. A custom renderer can apply the inverse transform in
+  a shader instead of converting the values to floats during decoding.
+- **Keep separately encoded chunks on one position grid.**
+  `EncoderOptions::set_attribute_grid_quantization` takes a world-space
+  spacing; use the same spacing for each tile so its quantization levels share
+  a coordinate lattice and reduce seams caused by per-chunk grids.
+- **Find which sections consume the compressed bytes.**
+  `MeshEncoder::encode_with_info` and
+  `PointCloudEncoder::encoded_point_cloud_info` report header and metadata,
+  mesh connectivity, per-attribute or joint point-cloud payload, and transform
+  sizes. Use this to see where bytes go when tuning a storage or network
+  budget.
+
+## [2.4.0](https://github.com/Filyus/draco-rust/compare/draco-core-v2.3.3...draco-core-v2.4.0) - 2026-11-22
+
+### Added
+
+- **Explicit quantization grids.** `EncoderOptions` can set an attribute's
+  quantization bits, origin and range, allowing separate encodes to share a
+  grid. Values outside the grid are clamped to its edges. Invalid grids and
+  non-finite source values are rejected.
+
 ## [2.3.3](https://github.com/Filyus/draco-rust/compare/draco-core-v2.3.2...draco-core-v2.3.3) - 2026-11-01
 
 ### Changed

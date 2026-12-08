@@ -10,7 +10,7 @@
 
 use wasm_bindgen::prelude::*;
 
-use js_sys::{Array, Object};
+use js_sys::{Array, Object, Reflect};
 
 // The conversion layer is `wasm-bridge`, shared with the other four modules:
 // geometry crosses as typed arrays, and everything read back from JavaScript is
@@ -27,7 +27,7 @@ pub use attributes::decode_draco;
 #[cfg(feature = "write")]
 use wasm_bridge::{
     f64_array_from_js, get_field, opt_bool_from_js, opt_i32_from_js, optional_f32_array,
-    optional_u8_array, required_f32_array, required_u32_array,
+    optional_u8_array, required_f32_array, required_u32_array, u8_array_from_js,
 };
 use wasm_bridge::{set_bool, set_js, set_opt_string, u8_array_to_js};
 
@@ -56,12 +56,71 @@ use draco_core::geometry_attribute::GeometryAttributeType;
 use draco_core::geometry_attribute::PointAttribute;
 use draco_core::geometry_indices::{FaceIndex, PointIndex};
 use draco_core::mesh::Mesh;
-#[cfg(feature = "write")]
+#[cfg(any(feature = "read", feature = "write"))]
 use draco_core::metadata::Metadata;
-
 // ===========================================================================
 // Reader
 // ===========================================================================
+
+/// Per-call ceilings and worker count for decoding a standalone stream.
+#[cfg(feature = "read")]
+#[derive(Clone, Copy)]
+pub(crate) struct DecodeOptions {
+    limits: draco_core::DecodeLimits,
+    threads: i32,
+}
+
+#[cfg(feature = "read")]
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self {
+            limits: draco_core::DecodeLimits::default(),
+            threads: 1,
+        }
+    }
+}
+
+#[cfg(feature = "read")]
+fn decode_option_u64(object: &Object, name: &str) -> Result<Option<u64>, String> {
+    let value = Reflect::get(object, &JsValue::from_str(name))
+        .map_err(|_| "decode options could not be read".to_string())?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let number = value
+        .as_f64()
+        .filter(|number| {
+            number.is_finite()
+                && number.fract() == 0.0
+                && (0.0..=9_007_199_254_740_991.0).contains(number)
+        })
+        .ok_or_else(|| format!("{name} must be a safe non-negative integer"))?;
+    Ok(Some(number as u64))
+}
+
+#[cfg(feature = "read")]
+pub(crate) fn decode_options_from_js(object: Option<&Object>) -> Result<DecodeOptions, String> {
+    let Some(object) = object else {
+        return Ok(DecodeOptions::default());
+    };
+    let mut options = DecodeOptions::default();
+    let mut limits = options.limits;
+    if let Some(value) = decode_option_u64(object, "max_points")? {
+        limits.max_points = value;
+    }
+    if let Some(value) = decode_option_u64(object, "max_faces")? {
+        limits.max_faces = value;
+    }
+    if let Some(value) = decode_option_u64(object, "max_decoded_bytes")? {
+        limits.max_decoded_bytes = value;
+    }
+    options.limits = limits;
+    if let Some(value) = decode_option_u64(object, "threads")? {
+        options.threads = i32::try_from(value)
+            .map_err(|_| "threads must fit in a non-negative 32-bit integer".to_string())?;
+    }
+    Ok(options)
+}
 
 /// Mesh data produced by the decoder, for JavaScript interop.
 #[cfg(feature = "read")]
@@ -113,6 +172,12 @@ pub struct ExtraAttribute {
     /// payload says which of its sixty-odd generics is `opacity`, and without
     /// it a consumer has a list of unlabelled columns.
     pub name: Option<String>,
+    /// The whole metadata block the payload's attribute metadata carries, when
+    /// it carries one, above the `name` it usually also names.
+    ///
+    /// A writer reads this to put it back; a decoded attribute carries what
+    /// its payload declared, and one with no metadata block reports `None`.
+    pub metadata: Option<Metadata>,
     /// How many bits to quantize it to when it is written, or `None` to keep
     /// its values exact.
     ///
@@ -124,6 +189,27 @@ pub struct ExtraAttribute {
     /// float attribute never reaches Draco's integer coder at all, so no
     /// prediction runs on it and it is stored at full width.
     pub quantization_bits: Option<i32>,
+    /// The quantization grid to quantize it on when it is written, as
+    /// `ExpertEncoder::SetAttributeExplicitQuantization` takes one: one origin
+    /// value per component and a single range over them all.
+    ///
+    /// Only a writer reads this, and only together with `quantization_bits`;
+    /// a decoded attribute always reports `None`. Without it the encoder
+    /// measures the attribute's own bounds and quantizes against those, which
+    /// is what it has always done -- the grid is for a caller who needs the
+    /// decoded values to sit on a grid they chose, one payload written next
+    /// to another sharing it, or one whose values must not move a grid that a
+    /// sidecar file already references.
+    ///
+    /// The bitstream does not change shape either way: the origin and the
+    /// range are written into it as the transform's parameters, exactly where
+    /// the measured bounds would have gone, and a decoder reads the stream
+    /// the same way.
+    pub quantization_origin: Option<Vec<f32>>,
+    /// The range of the grid named by `quantization_origin`, which must be a
+    /// finite value above zero. Values outside `[origin, origin + range]`
+    /// come back on the grid's edges rather than off it.
+    pub quantization_range: Option<f32>,
     /// One tuple per point, `components` long.
     pub values: Vec<f64>,
 }
@@ -141,6 +227,10 @@ pub struct ParseResult {
     pub warnings: Vec<String>,
     /// Every attribute the payload declared, in the order it declared them.
     pub attributes: Vec<AttributeInfo>,
+    /// The metadata the whole geometry carries, when the payload declares any:
+    /// global keys such as a splat's `sh_degree` or a producer's format
+    /// version ride there, above every attribute's own block.
+    pub metadata: Option<Metadata>,
 }
 
 /// One attribute as the payload declares it.
@@ -166,13 +256,27 @@ pub struct AttributeInfo {
     /// Whether the flat mesh interpreted this attribute. The rest are carried
     /// through unchanged rather than dropped, but nothing reads their meaning.
     pub read: bool,
+    /// The metadata block the payload carries for this attribute, when it
+    /// carries one.
+    pub metadata: Option<Metadata>,
 }
 
 /// Decode a standalone Draco payload.
 #[cfg(feature = "read")]
 #[wasm_bindgen]
-pub fn parse_drc_bytes(data: &[u8]) -> JsValue {
-    parse_result_to_js(&parse_drc_internal(data))
+pub fn parse_drc_bytes(data: &[u8], options: Option<Object>) -> JsValue {
+    let result = match decode_options_from_js(options.as_ref()) {
+        Ok(options) => parse_drc_internal_with_options(data, &options),
+        Err(error) => ParseResult {
+            success: false,
+            meshes: Vec::new(),
+            error: Some(error),
+            warnings: Vec::new(),
+            attributes: Vec::new(),
+            metadata: None,
+        },
+    };
+    parse_result_to_js(&result)
 }
 
 #[cfg(feature = "read")]
@@ -184,6 +288,9 @@ fn extra_attribute_to_js(extra: &ExtraAttribute) -> JsValue {
     set_js(&obj, "uniqueId", &JsValue::from(extra.unique_id));
     set_bool(&obj, "normalized", extra.normalized);
     set_opt_string(&obj, "name", &extra.name);
+    if let Some(metadata) = &extra.metadata {
+        set_js(&obj, "metadata", &attributes::metadata_to_js(metadata));
+    }
     set_js(&obj, "values", &f64_array_to_js(&extra.values));
     obj.into()
 }
@@ -239,15 +346,28 @@ fn parse_result_to_js(result: &ParseResult) -> JsValue {
             &JsValue::from_f64(attribute.values as f64),
         );
         set_bool(&attribute_obj, "read", attribute.read);
+        if let Some(metadata) = &attribute.metadata {
+            set_js(
+                &attribute_obj,
+                "metadata",
+                &attributes::metadata_to_js(metadata),
+            );
+        }
         attributes.push(&attribute_obj.into());
     }
     set_js(&obj, "attributes", &attributes.into());
+    if let Some(metadata) = &result.metadata {
+        set_js(&obj, "metadata", &attributes::metadata_to_js(metadata));
+    }
     obj.into()
 }
 
 /// Decodes a stream with the decoder this build carries.
 #[cfg(feature = "read")]
-pub(crate) fn decode_mesh(data: &[u8]) -> Result<Mesh, String> {
+pub(crate) fn decode_mesh_with_options(
+    data: &[u8],
+    options: &DecodeOptions,
+) -> Result<Mesh, String> {
     use draco_core::decoder_buffer::DecoderBuffer;
 
     let mut mesh = Mesh::new();
@@ -257,7 +377,9 @@ pub(crate) fn decode_mesh(data: &[u8]) -> Result<Mesh, String> {
     let mut decoder = draco_core::PointCloudDecoder::new();
     #[cfg(not(feature = "point-cloud-only"))]
     let mut decoder = draco_core::mesh_decoder::MeshDecoder::new();
-    let mut buffer = DecoderBuffer::new(data);
+    #[cfg(feature = "point-cloud-decode")]
+    decoder.set_threads(options.threads);
+    let mut buffer = DecoderBuffer::new(data).with_limits(options.limits);
     // Nothing catches a panic here. The decoder returns errors for every
     // malformed payload tried against it -- truncation at each of a payload's
     // byte offsets, and garbage -- and on wasm32 a catch would be theatre
@@ -271,8 +393,14 @@ pub(crate) fn decode_mesh(data: &[u8]) -> Result<Mesh, String> {
 }
 
 #[cfg(feature = "read")]
+#[cfg(test)]
 fn parse_drc_internal(data: &[u8]) -> ParseResult {
-    match decode_mesh(data) {
+    parse_drc_internal_with_options(data, &DecodeOptions::default())
+}
+
+#[cfg(feature = "read")]
+fn parse_drc_internal_with_options(data: &[u8], options: &DecodeOptions) -> ParseResult {
+    match decode_mesh_with_options(data, options) {
         Ok(mesh) => {
             let mut warnings = Vec::new();
             if mesh.num_faces() == 0 && cfg!(not(feature = "point-cloud-only")) {
@@ -293,6 +421,7 @@ fn parse_drc_internal(data: &[u8]) -> ParseResult {
                 meshes: vec![mesh_to_js_data(&mesh)],
                 error: None,
                 warnings,
+                metadata: mesh.metadata().map(|metadata| metadata.metadata().clone()),
             }
         }
         Err(error) => ParseResult {
@@ -301,6 +430,7 @@ fn parse_drc_internal(data: &[u8]) -> ParseResult {
             error: Some(error),
             warnings: vec![],
             attributes: vec![],
+            metadata: None,
         },
     }
 }
@@ -326,6 +456,9 @@ fn describe_attributes(mesh: &Mesh) -> Vec<AttributeInfo> {
                 unique_id: attribute.unique_id(),
                 values: attribute.size(),
                 read: first && attribute_type != GeometryAttributeType::Generic,
+                metadata: mesh
+                    .attribute_metadata_by_unique_id(attribute.unique_id())
+                    .map(|metadata| metadata.metadata().clone()),
             }
         })
         .collect()
@@ -402,7 +535,12 @@ fn read_extra_attributes(mesh: &Mesh) -> Vec<ExtraAttribute> {
             unique_id: attribute.unique_id(),
             normalized: attribute.normalized(),
             name: attribute_name(mesh, attribute.unique_id()),
+            metadata: mesh
+                .attribute_metadata_by_unique_id(attribute.unique_id())
+                .map(|metadata| metadata.metadata().clone()),
             quantization_bits: None,
+            quantization_origin: None,
+            quantization_range: None,
             values,
         });
     }
@@ -578,6 +716,14 @@ pub struct MeshInput {
     pub colors: Option<Vec<u8>>,
     /// Attributes to write back exactly as they were read, uninterpreted.
     pub extras: Option<Vec<ExtraAttribute>>,
+    /// The metadata the whole geometry carries, written into the payload's
+    /// geometry metadata block when it holds anything.
+    ///
+    /// A `.drc -> .drc` recode passes what [`parse_drc_bytes`][crate::parse_drc_bytes]
+    /// reported back here and keeps it; a payload whose meaning is in its
+    /// metadata -- a splat's `sh_degree`, a producer's format version -- loses
+    /// it otherwise.
+    pub metadata: Option<Metadata>,
 }
 
 /// Encoder options, named as the export panel's controls are.
@@ -590,10 +736,19 @@ pub struct ExportOptions {
     pub decoding_speed: Option<i32>,
     /// Quantization bits for positions.
     pub position_bits: Option<i32>,
+    /// The quantization grid for positions, one origin per component and one
+    /// range: `ExpertEncoder::SetAttributeExplicitQuantization`'s terms. Read
+    /// only with `position_bits`; without it the encoder quantizes against
+    /// the positions' own bounds, as it always has.
+    pub position_origin: Option<Vec<f32>>,
+    /// The range of the grid named by `position_origin`.
+    pub position_range: Option<f32>,
     /// Quantization bits for normals.
     pub normal_bits: Option<i32>,
     /// Quantization bits for texture coordinates.
     pub texcoord_bits: Option<i32>,
+    /// Quantization bits for colors.
+    pub color_bits: Option<i32>,
     /// Whether to write normals, when the mesh has them.
     pub include_normals: Option<bool>,
     /// Whether to write texture coordinates, when the mesh has them.
@@ -785,7 +940,17 @@ pub fn encode_draco(mesh_js: JsValue, options_js: JsValue) -> JsValue {
             });
         }
     };
-    let options = export_options_from_js(&options_js);
+    let options = match export_options_from_js(&options_js) {
+        Ok(options) => options,
+        Err(error) => {
+            return export_result_to_js(&ExportResult {
+                success: false,
+                binary_data: None,
+                error: Some(error),
+                draco_stats: None,
+            });
+        }
+    };
     export_result_to_js(&create_drc_internal(&mesh, &options))
 }
 
@@ -823,6 +988,10 @@ fn export_result_to_js(result: &ExportResult) -> JsValue {
 
 #[cfg(feature = "write")]
 fn mesh_input_from_js(value: &JsValue) -> Result<MeshInput, String> {
+    let metadata = match get_field(value, "metadata") {
+        None => None,
+        Some(metadata) => Some(metadata_from_js(&metadata, "metadata")?),
+    };
     Ok(MeshInput {
         positions: required_f32_array(value, "positions")?,
         indices: required_u32_array(value, "indices")?,
@@ -830,7 +999,60 @@ fn mesh_input_from_js(value: &JsValue) -> Result<MeshInput, String> {
         uvs: optional_f32_array(value, "uvs")?,
         colors: optional_u8_array(value, "colors")?,
         extras: optional_extras(value)?,
+        metadata,
     })
+}
+
+/// Treats `value` as a dictionary object, accepting `Object.create(null)` maps
+/// (for which `dyn_ref::<Object>()` fails because `instanceof Object` is false)
+/// while rejecting primitives and arrays.
+#[cfg(feature = "write")]
+fn plain_object(value: &JsValue, error: impl FnOnce() -> String) -> Result<&Object, String> {
+    if !value.is_object() || Array::is_array(value) {
+        return Err(error());
+    }
+    Ok(value.unchecked_ref::<Object>())
+}
+
+/// Reads a metadata block in the shape [`crate::parse_drc_bytes`] and
+/// [`decode_draco`][crate::decode_draco] report one: `entries` of byte arrays
+/// keyed by name, and optional nested `subMetadata`.
+///
+/// `entries` must be present even when empty -- a metadata object that carries
+/// nothing is not an error, but one that is not shaped like a metadata object
+/// is the caller's to see.
+#[cfg(feature = "write")]
+fn metadata_from_js(value: &JsValue, label: &str) -> Result<Metadata, String> {
+    let entries = get_field(value, "entries")
+        .ok_or_else(|| format!("{label} must carry entries, even empty ones"))?;
+    let entries = plain_object(&entries, || format!("{label} entries must be an object"))?;
+    let mut metadata = Metadata::new();
+    for key in Object::keys(entries) {
+        let name = key
+            .as_string()
+            .ok_or_else(|| format!("{label} entries must be keyed by strings"))?;
+        let raw = Reflect::get(entries, &key)
+            .map_err(|_| format!("{label}: entry {name} could not be read"))?;
+        let bytes = u8_array_from_js(&raw, &format!("{label}.{name}"))?;
+        metadata
+            .set_raw(&name, bytes)
+            .map_err(|error| format!("{label}: entry {name}: {error}"))?;
+    }
+    if let Some(sub) = get_field(value, "subMetadata") {
+        let sub = plain_object(&sub, || format!("{label} subMetadata must be an object"))?;
+        for key in Object::keys(sub) {
+            let name = key
+                .as_string()
+                .ok_or_else(|| format!("{label} subMetadata must be keyed by strings"))?;
+            let child = Reflect::get(sub, &key)
+                .map_err(|_| format!("{label}: sub-metadata {name} could not be read"))?;
+            let child = metadata_from_js(&child, &format!("{label}.{name}"))?;
+            metadata
+                .insert_sub_metadata(&name, child)
+                .map_err(|error| format!("{label}: sub-metadata {name}: {error}"))?;
+        }
+    }
+    Ok(metadata)
 }
 
 #[cfg(feature = "write")]
@@ -870,7 +1092,18 @@ fn extra_attribute_from_js(value: &JsValue) -> Result<ExtraAttribute, String> {
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
     let name = get_field(value, "name").and_then(|value| value.as_string());
+    let metadata = match get_field(value, "metadata") {
+        None => None,
+        Some(metadata) => Some(metadata_from_js(
+            &metadata,
+            "an extra attribute's metadata",
+        )?),
+    };
     let quantization_bits = opt_i32_from_js(value, "quantizationBits");
+    let quantization_origin = optional_f32_array(value, "quantizationOrigin")?;
+    let quantization_range = get_field(value, "quantizationRange")
+        .and_then(|value| value.as_f64())
+        .map(|value| value as f32);
     let values = get_field(value, "values")
         .ok_or_else(|| "an extra attribute must have values".to_string())?;
     let values = f64_array_from_js(&values, "values")?;
@@ -881,19 +1114,44 @@ fn extra_attribute_from_js(value: &JsValue) -> Result<ExtraAttribute, String> {
         unique_id,
         normalized,
         name,
+        metadata,
         quantization_bits,
+        quantization_origin,
+        quantization_range,
         values,
     })
 }
 
 #[cfg(feature = "write")]
-fn export_options_from_js(value: &JsValue) -> ExportOptions {
-    ExportOptions {
+fn color_bits_from_js(value: &JsValue) -> Result<Option<i32>, String> {
+    let Some(value) = get_field(value, "color_bits") else {
+        return Ok(None);
+    };
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    let Some(bits) = value.as_f64() else {
+        return Err("color_bits must be an integer from 0 through 30".to_string());
+    };
+    if !bits.is_finite() || bits.fract() != 0.0 || !(0.0..=30.0).contains(&bits) {
+        return Err("color_bits must be an integer from 0 through 30".to_string());
+    }
+    Ok((bits > 0.0).then_some(bits as i32))
+}
+
+#[cfg(feature = "write")]
+fn export_options_from_js(value: &JsValue) -> Result<ExportOptions, String> {
+    Ok(ExportOptions {
         encoding_speed: opt_i32_from_js(value, "encoding_speed"),
         decoding_speed: opt_i32_from_js(value, "decoding_speed"),
         position_bits: opt_i32_from_js(value, "position_bits"),
+        position_origin: optional_f32_array(value, "position_origin")?,
+        position_range: get_field(value, "position_range")
+            .and_then(|value| value.as_f64())
+            .map(|value| value as f32),
         normal_bits: opt_i32_from_js(value, "normal_bits"),
         texcoord_bits: opt_i32_from_js(value, "texcoord_bits"),
+        color_bits: color_bits_from_js(value)?,
         include_normals: opt_bool_from_js(value, "include_normals"),
         include_uvs: opt_bool_from_js(value, "include_uvs"),
         include_colors: opt_bool_from_js(value, "include_colors"),
@@ -902,7 +1160,7 @@ fn export_options_from_js(value: &JsValue) -> ExportOptions {
         prediction_search: opt_bool_from_js(value, "prediction_search"),
         spatial_point_order: opt_bool_from_js(value, "spatial_point_order"),
         point_order_search: opt_bool_from_js(value, "point_order_search"),
-    }
+    })
 }
 
 #[cfg(feature = "write")]
@@ -935,8 +1193,20 @@ fn create_drc_internal(input: &MeshInput, options: &ExportOptions) -> ExportResu
         2 => settings.set_encoding_method(1), // force EdgeBreaker
         _ => {}
     }
-    for (attribute_id, bits) in quantization {
-        settings.set_attribute_int(attribute_id, "quantization_bits", bits);
+    for request in &quantization {
+        settings.set_attribute_int(request.attribute_id, "quantization_bits", request.bits);
+        if let Some((origin, range)) = &request.grid {
+            // The grid lands under the same keys the C++ expert encoder
+            // writes, and the bitstream carries it as the transform's own
+            // parameters either way.
+            settings.set_attribute_explicit_quantization(
+                request.attribute_id,
+                request.bits,
+                origin.len(),
+                origin,
+                *range,
+            );
+        }
     }
     // All three are read only by the point-cloud coder, so setting them on
     // the way past costs a mesh encode nothing and keeps the one place
@@ -1042,6 +1312,18 @@ fn encode_as_point_cloud(
     }
 }
 
+/// One attribute's quantization request, resolved against the mesh that was
+/// built: the id the settings address it by, its bits, and the grid to
+/// quantize on when one was named.
+#[cfg(feature = "write")]
+struct QuantizationRequest {
+    attribute_id: i32,
+    bits: i32,
+    /// `ExpertEncoder::SetAttributeExplicitQuantization`'s terms, one origin
+    /// per component and one range.
+    grid: Option<(Vec<f32>, f32)>,
+}
+
 /// Build the mesh, and say which attribute id each bit setting belongs to.
 ///
 /// The ids are only knowable here: `set_attribute_int` addresses attributes by
@@ -1051,7 +1333,7 @@ fn encode_as_point_cloud(
 fn mesh_input_to_core_mesh(
     input: &MeshInput,
     options: &ExportOptions,
-) -> Result<(Mesh, Vec<(i32, i32)>), String> {
+) -> Result<(Mesh, Vec<QuantizationRequest>), String> {
     if !input.positions.len().is_multiple_of(3) {
         return Err("positions length must be divisible by 3".to_string());
     }
@@ -1071,6 +1353,30 @@ fn mesh_input_to_core_mesh(
     let mut mesh = Mesh::new();
     mesh.set_num_points(vertex_count);
     let mut quantization = Vec::new();
+    // The position grid the caller named, which pairs with `position_bits`.
+    // One of the two alone is a half request, and a grid is refused rather
+    // than silently ignored.
+    let position_grid = match (&options.position_origin, options.position_range) {
+        (Some(origin), Some(range)) => {
+            if origin.len() != 3 {
+                return Err(format!(
+                    "position_origin states {} components for a 3-component attribute",
+                    origin.len()
+                ));
+            }
+            Some((origin.clone(), range))
+        }
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err("position_origin needs position_range to name a grid".to_string())
+        }
+        (None, Some(_)) => {
+            return Err("position_range needs position_origin to name a grid".to_string())
+        }
+    };
+    if position_grid.is_some() && options.position_bits.is_none() {
+        return Err("a position grid needs position_bits to be quantized on".to_string());
+    }
 
     let position_id = mesh.add_attribute(float_attribute(
         GeometryAttributeType::Position,
@@ -1079,7 +1385,11 @@ fn mesh_input_to_core_mesh(
         vertex_count,
     ));
     if let Some(bits) = options.position_bits {
-        quantization.push((position_id, bits));
+        quantization.push(QuantizationRequest {
+            attribute_id: position_id,
+            bits,
+            grid: position_grid.clone(),
+        });
     }
 
     if options.include_normals.unwrap_or(true) {
@@ -1091,7 +1401,11 @@ fn mesh_input_to_core_mesh(
                 vertex_count,
             ));
             if let Some(bits) = options.normal_bits {
-                quantization.push((id, bits));
+                quantization.push(QuantizationRequest {
+                    attribute_id: id,
+                    bits,
+                    grid: None,
+                });
             }
         }
     }
@@ -1105,23 +1419,49 @@ fn mesh_input_to_core_mesh(
                 vertex_count,
             ));
             if let Some(bits) = options.texcoord_bits {
-                quantization.push((id, bits));
+                quantization.push(QuantizationRequest {
+                    attribute_id: id,
+                    bits,
+                    grid: None,
+                });
             }
         }
     }
 
     if options.include_colors.unwrap_or(true) {
         if let Some(colors) = channel(&input.colors, vertex_count * 4) {
-            let mut attribute = PointAttribute::new();
-            attribute.init(
-                GeometryAttributeType::Color,
-                4,
-                DataType::Uint8,
-                true,
-                vertex_count,
-            );
-            attribute.buffer_mut().write(0, &colors[..vertex_count * 4]);
-            mesh.add_attribute(attribute);
+            // Draco's quantization transform is defined for float attributes.
+            // Preserve the historical Uint8 stream when the option is absent;
+            // when requested, normalize the byte colors so `color_bits` reaches
+            // the same transform used for the other named channels.
+            let (attribute, quantization_bits) = if let Some(bits) = options.color_bits {
+                let normalized: Vec<f32> = colors[..vertex_count * 4]
+                    .iter()
+                    .map(|value| f32::from(*value) / 255.0)
+                    .collect();
+                let attribute =
+                    float_attribute(GeometryAttributeType::Color, 4, &normalized, vertex_count);
+                (attribute, Some(bits))
+            } else {
+                let mut attribute = PointAttribute::new();
+                attribute.init(
+                    GeometryAttributeType::Color,
+                    4,
+                    DataType::Uint8,
+                    true,
+                    vertex_count,
+                );
+                attribute.buffer_mut().write(0, &colors[..vertex_count * 4]);
+                (attribute, None)
+            };
+            let id = mesh.add_attribute(attribute);
+            if let Some(bits) = quantization_bits {
+                quantization.push(QuantizationRequest {
+                    attribute_id: id,
+                    bits,
+                    grid: None,
+                });
+            }
         }
     }
 
@@ -1173,6 +1513,42 @@ fn mesh_input_to_core_mesh(
         attribute.set_unique_id(unique_id);
         taken.push(unique_id);
         let id = mesh.add_attribute_preserve_unique_id(attribute);
+        // The grid pairs with the bits the same way the position grid pairs
+        // with its own, and is refused the same way when it arrives without
+        // them or when the two disagree on the attribute's width.
+        let grid = match (&extra.quantization_origin, extra.quantization_range) {
+            (Some(origin), Some(range)) => {
+                if origin.len() != components {
+                    return Err(format!(
+                        "attribute {} states a quantization origin of {} components \
+                         for {components}-component values",
+                        extra.name.as_deref().unwrap_or("without a name"),
+                        origin.len(),
+                    ));
+                }
+                if !matches!(data_type, DataType::Float32 | DataType::Float64) {
+                    return Err(format!(
+                        "attribute {} is {} and cannot take a quantization grid",
+                        extra.name.as_deref().unwrap_or("without a name"),
+                        extra.data_type,
+                    ));
+                }
+                Some((origin.clone(), range))
+            }
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(format!(
+                    "attribute {}: quantizationOrigin needs quantizationRange to name a grid",
+                    extra.name.as_deref().unwrap_or("without a name"),
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "attribute {}: quantizationRange needs quantizationOrigin to name a grid",
+                    extra.name.as_deref().unwrap_or("without a name"),
+                ))
+            }
+        };
         if let Some(bits) = extra.quantization_bits {
             // Quantization maps a float range onto integers. An attribute that
             // already is integers has nothing to map, and taking the request
@@ -1184,20 +1560,44 @@ fn mesh_input_to_core_mesh(
                     extra.data_type,
                 ));
             }
-            quantization.push((id, bits));
+            quantization.push(QuantizationRequest {
+                attribute_id: id,
+                bits,
+                grid,
+            });
+        } else if grid.is_some() {
+            return Err(format!(
+                "attribute {}: a quantization grid needs quantizationBits to be quantized on",
+                extra.name.as_deref().unwrap_or("without a name"),
+            ));
         }
-        // The name goes back into metadata under the id the attribute ended
+        // The attribute's metadata goes back under the id the attribute ended
         // up with, which is not always the one it arrived with. Dropping it
-        // here would make an export lossy in exactly the way that matters to a
-        // payload whose meaning is in its names.
+        // here would make an export lossy in exactly the way that matters to
+        // a payload whose meaning is in its names and its nested tables. A
+        // caller-supplied `name` still lands in it as `"name"`, alone or
+        // alongside the block that came with the attribute.
+        let mut attribute_metadata = extra.metadata.clone().unwrap_or_default();
         if let Some(name) = &extra.name {
-            let mut metadata = Metadata::new();
-            metadata
+            attribute_metadata
                 .set_string("name", name.clone())
                 .map_err(|error| format!("attribute name {name}: {error}"))?;
-            mesh.metadata_or_insert()
-                .set_attribute_metadata(unique_id, metadata);
         }
+        if !attribute_metadata.is_empty() {
+            mesh.metadata_or_insert()
+                .set_attribute_metadata(unique_id, attribute_metadata);
+        }
+    }
+
+    // The geometry's own metadata, same as the attributes': recoding a payload
+    // that carries one without passing it back would drop exactly the keys a
+    // consumer reads the payload by.
+    if let Some(metadata) = input
+        .metadata
+        .as_ref()
+        .filter(|metadata| !metadata.is_empty())
+    {
+        *mesh.metadata_or_insert().metadata_mut() = metadata.clone();
     }
 
     mesh.set_num_faces(input.indices.len() / 3);
@@ -1270,6 +1670,7 @@ mod tests {
             uvs: Some(vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]),
             colors: None,
             extras: None,
+            metadata: None,
         }
     }
 
@@ -1418,6 +1819,7 @@ mod tests {
             normals: None,
             uvs: None,
             colors: None,
+            metadata: None,
             extras: Some(vec![ExtraAttribute {
                 attribute_type: "GENERIC".to_string(),
                 components: 1,
@@ -1425,10 +1827,69 @@ mod tests {
                 unique_id: 7,
                 normalized: false,
                 name: None,
+                metadata: None,
                 quantization_bits: None,
+                quantization_origin: None,
+                quantization_range: None,
                 values: vec![-3.0, -2.0, -1.0, 0.0],
             }]),
         }
+    }
+
+    /// Metadata rides both ways through the entry points: a geometry-level
+    /// block and a per-attribute block written in come back from a decode,
+    /// and a name given alongside an attribute's own block loses neither.
+    #[test]
+    fn test_metadata_round_trips_through_the_entry_points() {
+        let mut input = splat_points();
+        input.metadata = Some({
+            let mut metadata = Metadata::new();
+            metadata.set_i32("sh_degree", 3).unwrap();
+            metadata.set_string("producer", "test").unwrap();
+            metadata
+        });
+        let extra = &mut input.extras.as_mut().unwrap()[0];
+        extra.name = Some("opacity".to_string());
+        extra.metadata = Some({
+            let mut metadata = Metadata::new();
+            metadata
+                .set_f64_array("transform", &[1.0, 0.0, 0.0])
+                .unwrap();
+            metadata
+        });
+        let exported = create_drc_internal(
+            &input,
+            &ExportOptions {
+                point_cloud: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(exported.success, "{:?}", exported.error);
+        let parsed = parse_drc_internal(&exported.binary_data.expect("a payload"));
+        assert!(parsed.success, "{:?}", parsed.error);
+
+        let metadata = parsed.metadata.as_ref().expect("geometry metadata");
+        assert_eq!(metadata.get_i32("sh_degree"), Some(3));
+        assert_eq!(metadata.get_string("producer"), Some("test"));
+
+        let extra = &parsed.meshes[0].extras[0];
+        let attribute_metadata = extra.metadata.as_ref().expect("attribute metadata");
+        assert_eq!(attribute_metadata.get_string("name"), Some("opacity"));
+        assert_eq!(
+            attribute_metadata.get_f64_array("transform"),
+            Some(vec![1.0, 0.0, 0.0])
+        );
+
+        // The declaration list carries the same block, so a reader that never
+        // touches the extras still sees it.
+        let declared = &parsed.attributes[1];
+        assert_eq!(
+            declared
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get_string("name")),
+            Some("opacity")
+        );
     }
 
     /// A named generic keeps its name through a write and a read, and takes the
@@ -1475,6 +1936,94 @@ mod tests {
                 "{quantized:?} is not on the two-bit grid"
             );
         }
+    }
+
+    /// A grid the caller names reaches the encoder and is what the decoded
+    /// values sit on: the measured bounds would have put these values on a
+    /// different grid entirely, and one value lies outside the named grid and
+    /// comes back on its edge.
+    #[test]
+    fn test_an_explicit_grid_reaches_the_encoder() {
+        let mut input = splat_points();
+        let extra = &mut input.extras.as_mut().unwrap()[0];
+        extra.quantization_bits = Some(8);
+        extra.quantization_origin = Some(vec![0.0]);
+        extra.quantization_range = Some(2.0);
+        // One point inside the grid, one below its origin, one past its top,
+        // one on the top edge.
+        extra.values = vec![1.0, -1.0, 3.0, 2.0];
+        let exported = create_drc_internal(
+            &input,
+            &ExportOptions {
+                point_cloud: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(exported.success, "{:?}", exported.error);
+        let parsed = parse_drc_internal(&exported.binary_data.expect("a payload"));
+        assert!(parsed.success, "{:?}", parsed.error);
+        let step = 2.0f64 / 255.0;
+        for value in &parsed.meshes[0].extras[0].values {
+            assert!(
+                (0.0..=2.0).contains(value),
+                "{value} came back off the grid it was clamped onto"
+            );
+            let distance = (value / step).round() * step - value;
+            assert!(distance.abs() < step / 2.0, "{value} is not on the grid");
+        }
+
+        // And a half-named grid is refused rather than quietly ignored.
+        let mut half = input.clone();
+        let extra = &mut half.extras.as_mut().unwrap()[0];
+        extra.quantization_range = None;
+        let exported = create_drc_internal(
+            &half,
+            &ExportOptions {
+                point_cloud: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(!exported.success);
+        assert!(
+            exported
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("quantizationOrigin"),
+            "{:?}",
+            exported.error
+        );
+    }
+
+    /// The position grid rides with `position_bits`, and a grid without its
+    /// bits is refused.
+    #[test]
+    fn test_a_position_grid_needs_its_bits() {
+        let grid =
+            |options: ExportOptions| create_drc_internal(&quad(), &ExportOptions { ..options });
+        let exported = grid(ExportOptions {
+            position_bits: Some(10),
+            position_origin: Some(vec![-1.0, -1.0, -1.0]),
+            position_range: Some(4.0),
+            ..Default::default()
+        });
+        assert!(exported.success, "{:?}", exported.error);
+
+        let refused = grid(ExportOptions {
+            position_origin: Some(vec![-1.0, -1.0, -1.0]),
+            position_range: Some(4.0),
+            ..Default::default()
+        });
+        assert!(!refused.success);
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("position_bits"),
+            "{:?}",
+            refused.error
+        );
     }
 
     /// Quantization maps floats onto integers, so asking it of an integer
@@ -1525,6 +2074,7 @@ mod tests {
             normals: None,
             uvs: None,
             colors: None,
+            metadata: None,
             extras: Some(vec![ExtraAttribute {
                 attribute_type: "GENERIC".to_string(),
                 components: 1,
@@ -1532,7 +2082,10 @@ mod tests {
                 unique_id: 7,
                 normalized: false,
                 name: None,
+                metadata: None,
                 quantization_bits: None,
+                quantization_origin: None,
+                quantization_range: None,
                 values: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
             }]),
         };

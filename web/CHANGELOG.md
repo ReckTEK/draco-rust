@@ -8,6 +8,80 @@ has changed in them; each package version has a section of its own.
 
 ## Unreleased
 
+## [0.4.3] - 2026-11-26
+
+- `@draco-rust/gltf/writer` and `GeometryWriteOptions.useDraco` accept
+  `gaussian_splat_quantization` for per-group precision controls over Gaussian
+  splat Float32 rotation (`rotation_bits`), scale, opacity, and spherical
+  harmonics (SH). SH rules can be set by degree or coefficient and support
+  explicit grids, including a centered grid that preserves exact zero. Integer
+  splat attributes always retain their input precision; Float32 rotation retains
+  its precision by default and is quantized only when `rotation_bits` is set.
+  `KHR_gaussian_splatting` point clouds default to sequential encoding in auto
+  mode, and forcing KD-tree with unquantized Float32 rotation is rejected unless
+  `rotation_bits` is set.
+- `@draco-rust/encoder` automatic point-cloud method selection now caps KD-tree
+  at 12 total components across all attributes, falling back to sequential
+  encoding for wider clouds such as Gaussian splats while still honoring
+  explicit KD-tree requests.
+- Quantized Float32 opacity uses the observed range when decoded values stay
+  within `[0, 1]`, preserving distinctions in narrow ranges. If source values
+  fall outside that interval or rounding would decode opacity above 1, the
+  writer uses a fixed `[0, 1]` grid.
+- SH coefficient names require one ASCII digit per placeholder in
+  `SH_DEGREE_<l>_COEF_<n>`, with degree 0–3 and index 0–2×degree. A malformed
+  name such as `SH_DEGREE_01_COEF_00` is rejected instead of aliasing
+  `SH_DEGREE_1_COEF_0`.
+
+## [0.4.2] - 2026-11-25
+
+- `@draco-rust/gltf/writer` accepts the remaining Draco compression options,
+  including shared POSITION grids, output limits, point-cloud opt-in and point
+  ordering/prediction controls. Existing positional calls remain valid.
+- `@draco-rust/decoder` exposes geometry and per-attribute Draco metadata,
+  including nested blocks. `@draco-rust/encoder` accepts the same shape so a
+  `.drc` decode/re-encode can preserve metadata entries and their raw bytes.
+- `@draco-rust/gltf` and `@draco-rust/decoder` accept per-stream Draco decode
+  ceilings. Worker and three.js paths forward the same settings; the `threads`
+  field is accepted for API parity, while WebAssembly currently stays
+  single-threaded.
+- `@draco-rust/encoder` accepts `color_bits` for its named color attribute and
+  explicit position and extra-attribute quantization grids. Explicit color
+  quantization uses a normalized float attribute; the default byte path is
+  unchanged. Partial grids, wrong component counts and non-float attributes
+  are rejected.
+- The docs clarify that the standard `@draco-rust/gltf` reader does not decode
+  Draco-compressed `POINTS` primitives: `KHR_draco_mesh_compression` defines
+  triangle meshes.
+  The `/writer` build and converter include point-cloud decoding; writing
+  `POINTS` stays opt-in.
+
+## [0.4.1] - 2026-11-18
+
+- `@draco-rust/gltf` rejects malformed `EXT_meshopt_compression` streams with
+  reserved channel modes or bits, malformed codeaux tables, unterminated index
+  varints, or triangle streams that read unwritten FIFO entries.
+
+## [0.4.0] - 2026-11-12
+
+- **Breaking: glTF validation now follows the pinned 2.1 draft more closely.**
+  Draft validation rejects accessor component types and indexed attribute
+  semantics that are not in the snapshot, and checks asset version fields,
+  mesh structure, and external asset MIME types. The lossless document model
+  still preserves unknown component codes in the original JSON.
+- `@draco-rust/gltf` now reads and writes quantized mesh attributes when
+  `KHR_mesh_quantization` is declared. This includes normalized byte and short
+  normals in ordinary and Draco-compressed primitives.
+- Raw glTF geometry writes align each attribute element and keep integer
+  `POSITION` bounds. `Import::from_geometry` declares
+  `KHR_mesh_quantization` when its geometry needs it.
+- GLB v3 buffer references can select any plain chunk type. Imports accept a
+  buffer that uses a prefix of its chunk, skip unused encoded chunks, and
+  enforce the chunk encoding when reading payloads. GLB v3 writers place
+  alignment padding outside chunk lengths.
+
+## [0.3.1] - 2026-11-01
+
 - **PLY position warnings identify each affected component.** When the
   declared type cannot always be represented by the position attribute, the
   warning names the source and destination types and says precision may be
@@ -28,10 +102,11 @@ has changed in them; each package version has a section of its own.
   The mesh coder writes faces, and a faceless mesh writes none of the points
   with them: the file came out a header with no geometry in it, and a cloud
   round-tripped through the converter came back empty. The export now takes the
-  point-cloud route the splat branch already took, sequential with the order
-  search -- smaller than the kd-tree coder on every capture measured and faster
-  to decode, for roughly twice the encode time -- and warns that the search may
-  reorder the points.
+  point-cloud route the splat branch already took. By default it uses
+  sequential encoding with the order search; an explicit KD-tree choice is
+  preserved. In the captures measured, the default made smaller files and
+  decoded faster than KD-tree, at roughly twice its encode time. The warning
+  says point order may change.
 - `@draco-rust/encoder` takes a `point_order_search` option: the Hilbert curve
   refined against the other attributes, kept only when the coder prices it
   under the order the points came in, so a scan-ordered capture keeps its

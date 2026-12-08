@@ -1,13 +1,14 @@
 use std::path::Path;
 
+use crate::container::{parse_gltf_container_with_layout, resolve_glb_v3_buffers};
 use crate::json::{JsonRef, Patches, Value};
 
 use crate::extensions::meshopt_extension;
 #[cfg(feature = "draco-decode")]
 use crate::PrimitiveRef;
 use crate::{
-    meshopt, parse_gltf_container, resolve_gltf_buffers, GltfBufferReference, GltfContainerFormat,
-    MeshoptFilter, MeshoptMode, ResourceLimits, ResourceResolver,
+    meshopt, resolve_gltf_buffers, GltfBufferReference, GltfContainerFormat, MeshoptFilter,
+    MeshoptMode, ResourceLimits, ResourceResolver,
 };
 use crate::{Document, Error, ExtensionRegistry, ResourceStore, Result, ValidationProfile};
 #[cfg(feature = "resources")]
@@ -215,6 +216,11 @@ impl Import {
         self.profile
     }
 
+    #[cfg(feature = "geometry")]
+    pub(crate) fn mesh_quantization(&self) -> bool {
+        crate::attribute_rules::mesh_quantization(self.document().as_json())
+    }
+
     #[cfg(feature = "write")]
     pub(crate) fn validate_after_write(&self) -> Result<()> {
         self.document().validate(self.profile)?;
@@ -292,7 +298,28 @@ impl Import {
             }
             Ok(())
         }
-        visit(self.document().as_json(), &self.extensions)
+        let document = self.document();
+        let root = document.as_json();
+        visit(root, &self.extensions)?;
+
+        // Some registered extensions are transform-safe only for particular
+        // documents. Collecting references validates those contracts before
+        // encoding starts; `compact_draco_only_resources` repeats the walk to
+        // build its actual keep sets after adding the Draco payload.
+        let mut accessors = vec![
+            false;
+            root.get("accessors")
+                .and_then(JsonRef::as_array)
+                .map_or(0, |values| values.len())
+        ];
+        let mut buffer_views = vec![
+            false;
+            root.get("bufferViews")
+                .and_then(JsonRef::as_array)
+                .map_or(0, |values| values.len())
+        ];
+        self.extensions
+            .collect_binary_references(document, &mut accessors, &mut buffer_views)
     }
 
     /// Iterates primitives carrying the built-in Draco extension.
@@ -361,7 +388,16 @@ impl Import {
         let mut contract = crate::DracoPrimitiveContract::new()
             .with_limits(self.draco_decode.limits)
             .with_threads(self.draco_decode.threads)
-            .with_profile(self.profile);
+            .with_profile(self.profile)
+            .with_mesh_quantization(self.mesh_quantization());
+        // The declared mode rides the contract: it is what makes a compressed
+        // `POINTS` primitive come back as points rather than failing
+        // element-count validation against a mesh's shape, and what leaves
+        // the index accessor's count unchecked for anything but triangles.
+        let mode = crate::PrimitiveMode::from_gltf(primitive.mode()).ok_or_else(|| {
+            Error::Geometry(crate::GeometryError::InvalidPrimitiveMode(primitive.mode()))
+        })?;
+        contract = contract.with_mode(mode);
         for (semantic, index) in primitive.attribute_indices() {
             let accessor = self.document().accessor(index);
             let count = accessor.and_then(crate::Accessor::count).ok_or_else(|| {
@@ -471,6 +507,22 @@ impl Import {
         let mode = crate::PrimitiveMode::from_gltf(reference.mode()).ok_or_else(|| {
             Error::Geometry(crate::GeometryError::InvalidPrimitiveMode(reference.mode()))
         })?;
+        if crate::extensions::splat_draco_extension(reference.value()).is_some() {
+            #[cfg(feature = "draco-point-cloud-decode")]
+            {
+                let parsed = crate::splat_draco::contract(self.document(), reference)?;
+                let extension = crate::DracoPrimitiveExtension::from_contract(parsed);
+                let (decoded, contract) =
+                    self.decode_draco_mesh_with(reference, draco, validated)?;
+                let mut geometry = extension.pack(&decoded, &contract, Vec::new())?;
+                crate::splat_draco::validate_decoded(self.document(), reference, &mut geometry)?;
+                return Ok(geometry);
+            }
+            #[cfg(not(feature = "draco-point-cloud-decode"))]
+            return Err(Error::Extension(
+                "Draco splats require point-cloud decoding".into(),
+            ));
+        }
         if reference
             .extension(crate::KHR_DRACO_MESH_COMPRESSION)
             .is_some()
@@ -484,26 +536,16 @@ impl Import {
                 .ok_or_else(|| Error::Extension("missing Draco extension".into()))?;
                 let (decoded, contract) =
                     self.decode_draco_mesh_with(reference, draco, validated)?;
-                let compressed = extension.pack(&decoded, &contract)?;
                 // The spec: attributes the extension does not list "must be
                 // processed as usual". Their count must match the stream.
                 let source = self.accessor_source();
-                let mut attributes = compressed.attributes().to_vec();
+                let mut attributes = Vec::new();
                 for (semantic, index) in reference.attribute_indices() {
                     if extension.unique_id(semantic).is_none() {
                         attributes.push(read_packed_attribute(&source, semantic, index)?);
                     }
                 }
-                if attributes.len() == compressed.attributes().len() {
-                    return Ok(compressed);
-                }
-                let geometry = crate::PackedGeometry::new(
-                    compressed.mode(),
-                    attributes,
-                    compressed.indices().cloned(),
-                )?;
-                geometry.validate(self.profile)?;
-                return Ok(geometry);
+                return extension.pack(&decoded, &contract, attributes);
             }
             #[cfg(not(feature = "draco-decode"))]
             return Err(Error::Extension(
@@ -533,7 +575,7 @@ impl Import {
             })
             .transpose()?;
         let geometry = crate::PackedGeometry::new(mode, attributes, indices)?;
-        geometry.validate(self.profile)?;
+        geometry.validate_with_quantization(self.profile, self.mesh_quantization())?;
         Ok(geometry)
     }
 
@@ -544,9 +586,10 @@ impl Import {
         &self,
         primitive: PrimitiveRef<'_>,
     ) -> Result<(draco_core::Mesh, Vec<(String, u32)>)> {
-        if primitive
-            .extension(crate::KHR_DRACO_MESH_COMPRESSION)
-            .is_some()
+        if crate::extensions::splat_draco_extension(primitive.value()).is_some()
+            || primitive
+                .extension(crate::KHR_DRACO_MESH_COMPRESSION)
+                .is_some()
         {
             return Err(Error::Extension("primitive uses Draco compression".into()));
         }
@@ -616,7 +659,7 @@ impl Import {
             crate::OutputFormat::GlbV3 => crate::GltfContainerFormat::GlbV3,
         };
         if format.is_glb() {
-            let (json, bin) = self.consolidated_glb_payload()?;
+            let (json, bin) = self.consolidated_glb_payload(format)?;
             return Ok(crate::container::build_glb_from_json(&json, &bin, format)?);
         }
         self.document().to_json_bytes()
@@ -682,7 +725,7 @@ impl Import {
 
     /// Creates a GLB payload by consolidating resolved buffers while retaining
     /// every bufferView index and all non-resource JSON verbatim.
-    fn consolidated_glb_payload(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn consolidated_glb_payload(&self, format: GltfContainerFormat) -> Result<(Vec<u8>, Vec<u8>)> {
         let declared = self.document().buffers().len();
         if declared != self.resources.buffers.len() {
             return Err(Error::ResourceLimit(format!(
@@ -701,13 +744,21 @@ impl Import {
                 .map_err(|_| Error::ResourceLimit("GLB consolidation allocation failed".into()))?;
             bin.extend_from_slice(resource);
         }
+        let version = self
+            .document()
+            .as_json()
+            .get("asset")
+            .and_then(|asset| asset.get("version"))
+            .and_then(JsonRef::as_str);
+        let explicit_chunk =
+            format == GltfContainerFormat::GlbV3 && version == Some("2.1") && !bin.is_empty();
         Ok((
-            consolidated_glb_json(self.document(), &offsets, bin.len())?,
+            consolidated_glb_json(self.document(), &offsets, bin.len(), explicit_chunk)?,
             bin,
         ))
     }
 
-    /// Materializes all Draco primitives as ordinary indexed triangle geometry.
+    /// Materializes Draco primitives as ordinary mesh or point geometry.
     #[cfg(all(feature = "write", feature = "draco-decode"))]
     pub fn decompress_in_place(&mut self) -> Result<()> {
         let mut candidate = self.clone();
@@ -733,6 +784,7 @@ impl Import {
                 if primitive
                     .extension(crate::KHR_DRACO_MESH_COMPRESSION)
                     .is_none()
+                    && crate::extensions::splat_draco_extension(primitive.value()).is_none()
                 {
                     continue;
                 }
@@ -916,6 +968,7 @@ fn consolidated_glb_json(
     document: &Document,
     offsets: &[usize],
     bin_len: usize,
+    explicit_chunk: bool,
 ) -> Result<Vec<u8>> {
     let root = document.as_json();
     let mut patches = Patches::default();
@@ -939,7 +992,8 @@ fn consolidated_glb_json(
             )?;
         }
     }
-    let buffers = format!(r#"[{{"byteLength":{bin_len}}}]"#);
+    let chunk = if explicit_chunk { r#","chunk":1"# } else { "" };
+    let buffers = format!(r#"[{{"byteLength":{bin_len}{chunk}}}]"#);
     match root.get("buffers") {
         Some(value) => patches.replace(value, buffers.into_bytes()),
         None => patches.append(root, format!(r#""buffers":{buffers}"#).into_bytes()),
@@ -1107,7 +1161,7 @@ pub fn parse_with_options(
     profile: ValidationProfile,
     extensions: &ExtensionRegistry,
 ) -> Result<Import> {
-    let container = parse_gltf_container(bytes)?;
+    let (container, layout) = parse_gltf_container_with_layout(bytes)?;
     let document = Document::from_json_bytes(container.json)?;
     document.validate(profile)?;
     extensions.validate(&document)?;
@@ -1149,13 +1203,17 @@ pub fn parse_with_options(
             meshopt_fallback,
         });
     }
-    let mut buffers = resolve_gltf_buffers(
-        &references,
-        container.format,
-        &container.bin_chunks,
-        resolver,
-        limits,
-    )?;
+    let mut buffers = if let Some(layout) = layout {
+        resolve_glb_v3_buffers(&references, bytes, &layout, resolver, limits)?
+    } else {
+        resolve_gltf_buffers(
+            &references,
+            container.format,
+            &container.bin_chunks,
+            resolver,
+            limits,
+        )?
+    };
     decode_meshopt_buffer_views(&document, &mut buffers)?;
     Ok(Import {
         // Validated above, against the same profile and registry the import
@@ -1264,7 +1322,7 @@ mod tests {
         for source in documents {
             let document = Document::from_json_bytes(source.as_bytes()).unwrap();
             let tree = consolidated_glb_json_on_a_tree(&document, &offsets, 5000).unwrap();
-            let tape = consolidated_glb_json(&document, &offsets, 5000).unwrap();
+            let tape = consolidated_glb_json(&document, &offsets, 5000, false).unwrap();
             assert_eq!(
                 String::from_utf8_lossy(&tape),
                 String::from_utf8_lossy(&tree),
@@ -1373,9 +1431,8 @@ mod tests {
         );
     }
 
-    /// A version 3 file whose buffers name their chunks reads, and writes back
-    /// without the `chunk` property, which no longer means anything once the
-    /// bytes have moved into one chunk or a companion file.
+    /// Consolidation rewrites explicit chunk references to the new BIN chunk.
+    /// Companion files replace chunk references with URIs.
     #[test]
     fn buffers_that_name_glb_chunks_survive_a_rewrite() {
         let json = br#"{"asset":{"version":"2.1"},
@@ -1407,6 +1464,10 @@ mod tests {
 
         let rewritten = import.to_bytes(crate::OutputFormat::GlbV3).unwrap();
         let reread = parse(&rewritten, ValidationProfile::Gltf21Draft).unwrap();
+        assert_eq!(
+            reread.document().as_value()["buffers"][0]["chunk"].as_u64(),
+            Some(1)
+        );
         assert_eq!(reread.resources.buffers.len(), 1);
         assert_eq!(reread.resources.buffers[0][..8], [1, 2, 3, 4, 5, 6, 7, 8]);
 

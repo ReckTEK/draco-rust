@@ -9,10 +9,10 @@ use crate::{
 /// Storage selected for newly written primitive geometry.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum GeometryEncoding {
-    /// Store geometry in ordinary tightly packed glTF accessors.
+    /// Store geometry in ordinary glTF accessors.
     #[default]
     Raw,
-    /// Encode geometry with `KHR_draco_mesh_compression`.
+    /// Encode geometry with the Draco extension selected by the options.
     #[cfg(feature = "draco-encode")]
     Draco(crate::CompressionOptions),
 }
@@ -63,7 +63,7 @@ impl Import {
         geometry: &PackedGeometry,
         options: GeometryWriteOptions,
     ) -> Result<GeometryWriteReport> {
-        geometry.validate(self.validation_profile())?;
+        geometry.validate_with_quantization(self.validation_profile(), self.mesh_quantization())?;
         let mut candidate = self.clone();
         let source_bytes = total_bytes(&candidate)?;
         let raw_bytes = candidate.write_raw_primitive_inner(primitive, geometry)?;
@@ -107,7 +107,6 @@ impl Import {
         geometry: &PackedGeometry,
         options: GeometryWriteOptions,
     ) -> Result<PrimitiveIndex> {
-        geometry.validate(self.validation_profile())?;
         let mut candidate = self.clone();
         let primitives = candidate
             .document_mut()
@@ -150,7 +149,15 @@ impl Import {
         profile: ValidationProfile,
         options: GeometryWriteOptions,
     ) -> Result<Self> {
-        geometry.validate(profile)?;
+        let quantized = match geometry.validate(profile) {
+            Ok(()) => false,
+            Err(core_error) => {
+                geometry
+                    .validate_with_quantization(profile, true)
+                    .map_err(|_| core_error)?;
+                true
+            }
+        };
         let version = match profile {
             ValidationProfile::Gltf20 => "2.0",
             ValidationProfile::Gltf21Draft => "2.1",
@@ -159,6 +166,13 @@ impl Import {
             "{{\"asset\":{{\"version\":\"{version}\"}},\"buffers\":[],\"bufferViews\":[],\"accessors\":[],\"meshes\":[{{\"primitives\":[]}}],\"nodes\":[{{\"mesh\":0}}],\"scenes\":[{{\"nodes\":[0]}}],\"scene\":0}}"
         );
         let mut import = crate::parse(document.as_bytes(), profile)?;
+        if quantized {
+            let root = import.document_mut().as_value_mut();
+            for field in ["extensionsUsed", "extensionsRequired"] {
+                root[field] =
+                    Value::Array(vec![Value::from(crate::attribute_rules::MESH_QUANTIZATION)]);
+            }
+        }
         import.push_primitive(MeshIndex(0), geometry, options)?;
         Ok(import)
     }
@@ -180,14 +194,27 @@ impl Import {
         for attribute in geometry.attributes() {
             pad_to_four(&mut bytes);
             let offset = bytes.len();
-            bytes.extend_from_slice(attribute.bytes());
-            views.push((offset, attribute.bytes().len(), 34962u32));
+            let width = attribute.component_type().byte_width();
+            let element = width * usize::from(attribute.components());
+            let stride = element.next_multiple_of(4);
+            if stride == element {
+                bytes.extend_from_slice(attribute.bytes());
+            } else {
+                for value in attribute.bytes().chunks_exact(element) {
+                    bytes.extend_from_slice(value);
+                    pad_to_four(&mut bytes);
+                }
+            }
+            let byte_stride = (stride != element
+                || width < 4 && self.validation_profile() == ValidationProfile::Gltf21Draft)
+                .then_some(stride);
+            views.push((offset, bytes.len() - offset, 34962u32, byte_stride));
         }
         let index_view = if let Some(indices) = geometry.indices() {
             pad_to_four(&mut bytes);
             let offset = bytes.len();
             bytes.extend_from_slice(indices.bytes());
-            views.push((offset, indices.bytes().len(), 34963u32));
+            views.push((offset, indices.bytes().len(), 34963u32, None));
             Some(views.len() - 1)
         } else {
             None
@@ -198,13 +225,17 @@ impl Import {
         ensure_root_array(root, "buffers")?
             .push(Value::object([("byteLength", Value::from(bytes.len()))]));
         let first_view = ensure_root_array(root, "bufferViews")?.len();
-        for (offset, length, target) in &views {
-            ensure_root_array(root, "bufferViews")?.push(Value::object([
+        for (offset, length, target, stride) in &views {
+            let mut view = Value::object([
                 ("buffer", Value::from(buffer_index)),
                 ("byteOffset", Value::from(*offset)),
                 ("byteLength", Value::from(*length)),
                 ("target", Value::from(*target as u64)),
-            ]));
+            ]);
+            if let Some(stride) = stride {
+                view["byteStride"] = Value::from(*stride);
+            }
+            ensure_root_array(root, "bufferViews")?.push(view);
         }
 
         let first_accessor = ensure_root_array(root, "accessors")?.len();
@@ -411,36 +442,56 @@ fn read_bound_scalar(
     offset: usize,
     component_type: ComponentType,
 ) -> std::result::Result<BoundScalar, GeometryError> {
-    let bytes = &bytes[offset..offset + component_type.byte_width()];
+    let width = component_type.byte_width();
+    let end = offset
+        .checked_add(width)
+        .ok_or(GeometryError::ByteSizeOverflow)?;
+    let scalar = bytes.get(offset..end).ok_or(GeometryError::ByteLength {
+        kind: "accessor scalar",
+        actual: bytes.len().saturating_sub(offset),
+        expected: width,
+    })?;
     let scalar = match component_type {
-        ComponentType::I8 => BoundScalar::Signed(bytes[0] as i8 as i64),
-        ComponentType::U8 => BoundScalar::Unsigned(bytes[0] as u64),
+        ComponentType::I8 => {
+            BoundScalar::Signed(i8::from_le_bytes(read_bytes::<1>(scalar)?) as i64)
+        }
+        ComponentType::U8 => {
+            BoundScalar::Unsigned(u8::from_le_bytes(read_bytes::<1>(scalar)?) as u64)
+        }
         ComponentType::I16 => {
-            BoundScalar::Signed(i16::from_le_bytes(bytes.try_into().unwrap()) as i64)
+            BoundScalar::Signed(i16::from_le_bytes(read_bytes::<2>(scalar)?) as i64)
         }
         ComponentType::U16 => {
-            BoundScalar::Unsigned(u16::from_le_bytes(bytes.try_into().unwrap()) as u64)
+            BoundScalar::Unsigned(u16::from_le_bytes(read_bytes::<2>(scalar)?) as u64)
         }
         ComponentType::I32 => {
-            BoundScalar::Signed(i32::from_le_bytes(bytes.try_into().unwrap()) as i64)
+            BoundScalar::Signed(i32::from_le_bytes(read_bytes::<4>(scalar)?) as i64)
         }
         ComponentType::U32 => {
-            BoundScalar::Unsigned(u32::from_le_bytes(bytes.try_into().unwrap()) as u64)
+            BoundScalar::Unsigned(u32::from_le_bytes(read_bytes::<4>(scalar)?) as u64)
         }
         ComponentType::F32 => {
-            BoundScalar::Float(f32::from_le_bytes(bytes.try_into().unwrap()) as f64)
+            BoundScalar::Float(f32::from_le_bytes(read_bytes::<4>(scalar)?) as f64)
         }
         ComponentType::F16 => {
-            BoundScalar::Float(half_to_f32(u16::from_le_bytes(bytes.try_into().unwrap())) as f64)
+            BoundScalar::Float(half_to_f32(u16::from_le_bytes(read_bytes::<2>(scalar)?)) as f64)
         }
-        ComponentType::F64 => BoundScalar::Float(f64::from_le_bytes(bytes.try_into().unwrap())),
-        ComponentType::I64 => BoundScalar::Signed(i64::from_le_bytes(bytes.try_into().unwrap())),
-        ComponentType::U64 => BoundScalar::Unsigned(u64::from_le_bytes(bytes.try_into().unwrap())),
+        ComponentType::F64 => BoundScalar::Float(f64::from_le_bytes(read_bytes::<8>(scalar)?)),
+        ComponentType::I64 => BoundScalar::Signed(i64::from_le_bytes(read_bytes::<8>(scalar)?)),
+        ComponentType::U64 => BoundScalar::Unsigned(u64::from_le_bytes(read_bytes::<8>(scalar)?)),
     };
     if matches!(scalar, BoundScalar::Float(value) if !value.is_finite()) {
         return Err(GeometryError::NonFinitePosition);
     }
     Ok(scalar)
+}
+
+fn read_bytes<const N: usize>(bytes: &[u8]) -> std::result::Result<[u8; N], GeometryError> {
+    crate::byte_reader::array(bytes).ok_or(GeometryError::ByteLength {
+        kind: "accessor scalar",
+        actual: bytes.len(),
+        expected: N,
+    })
 }
 
 fn half_to_f32(bits: u16) -> f32 {
@@ -539,31 +590,53 @@ fn remove_draco_extension(primitive: &mut Value) {
         return;
     };
     extensions.retain(|(name, _)| name != crate::KHR_DRACO_MESH_COMPRESSION);
+    if let Some((_, splat)) = extensions
+        .iter_mut()
+        .find(|(name, _)| name == "KHR_gaussian_splatting")
+    {
+        if let Some(children) = splat.get_mut("extensions") {
+            remove_key(children, crate::extensions::SPLAT_DRACO);
+            if children
+                .as_object()
+                .is_some_and(|children| children.is_empty())
+            {
+                remove_key(splat, "extensions");
+            }
+        }
+    }
     if extensions.is_empty() {
         remove_key(primitive, "extensions");
     }
 }
 
 fn remove_unused_draco_name(root: &mut Value) {
-    let still_used = root
+    let mut mesh_draco = false;
+    let mut splat_draco = false;
+    for primitive in root
         .get("meshes")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|mesh| mesh.get("primitives").and_then(Value::as_array))
         .flatten()
-        .any(|primitive| {
-            primitive
-                .get("extensions")
-                .and_then(|extensions| extensions.get(crate::KHR_DRACO_MESH_COMPRESSION))
-                .is_some()
-        });
-    if still_used {
-        return;
+    {
+        let extensions = primitive.get("extensions");
+        mesh_draco |= extensions
+            .and_then(|extensions| extensions.get(crate::KHR_DRACO_MESH_COMPRESSION))
+            .is_some();
+        splat_draco |= extensions
+            .and_then(|extensions| extensions.get("KHR_gaussian_splatting"))
+            .and_then(|splat| splat.get("extensions"))
+            .and_then(|children| children.get(crate::extensions::SPLAT_DRACO))
+            .is_some();
     }
     for name in ["extensionsUsed", "extensionsRequired"] {
         if let Some(values) = root.get_mut(name).and_then(Value::as_array_mut) {
-            values.retain(|value| value.as_str() != Some(crate::KHR_DRACO_MESH_COMPRESSION));
+            values.retain(|value| match value.as_str() {
+                Some(crate::KHR_DRACO_MESH_COMPRESSION) => mesh_draco,
+                Some(crate::extensions::SPLAT_DRACO) => splat_draco,
+                _ => true,
+            });
             if values.is_empty() {
                 remove_key(root, name);
             }
@@ -573,7 +646,23 @@ fn remove_unused_draco_name(root: &mut Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::finite_float_lexeme;
+    use super::{finite_float_lexeme, read_bound_scalar};
+    use crate::{ComponentType, GeometryError};
+
+    #[test]
+    fn bound_scalar_rejects_truncated_bytes() {
+        let error = read_bound_scalar(&[0], 0, ComponentType::I16)
+            .err()
+            .expect("truncated scalar must be rejected");
+        assert_eq!(
+            error,
+            GeometryError::ByteLength {
+                kind: "accessor scalar",
+                actual: 1,
+                expected: 2,
+            }
+        );
+    }
 
     #[test]
     fn exact_float_lexemes_roundtrip() {

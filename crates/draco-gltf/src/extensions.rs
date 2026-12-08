@@ -12,6 +12,20 @@ use crate::{Document, Error, Result};
 
 /// Extension name for the Khronos Draco mesh compression contract.
 pub const KHR_DRACO_MESH_COMPRESSION: &str = "KHR_draco_mesh_compression";
+#[cfg(feature = "geometry")]
+pub(crate) const SPLAT_DRACO: &str = "TEST_gaussian_splatting_compression_draco";
+
+#[cfg(feature = "geometry")]
+pub(crate) fn splat_draco_extension(primitive: JsonRef<'_>) -> Option<JsonRef<'_>> {
+    primitive
+        .get("extensions")?
+        .get("KHR_gaussian_splatting")?
+        .get("extensions")?
+        .get(SPLAT_DRACO)
+}
+
+/// Extension name for animation channels targeting JSON Pointer properties.
+pub const KHR_ANIMATION_POINTER: &str = "KHR_animation_pointer";
 
 /// Extension name for the meshoptimizer buffer view compression contract.
 ///
@@ -118,9 +132,12 @@ pub const BINARY_FREE_EXTENSIONS: &[&str] = &[
     //
     // Registering it is what lets an asset that mixes splats with ordinary
     // geometry be compressed at all, since the document-wide transform guard
-    // refuses on any unregistered extension anywhere in the file. The splat
-    // primitives themselves stay untouched either way: they are POINTS, and
-    // compression takes only modes 4..=6.
+    // refuses on any unregistered extension anywhere in the file.
+    //
+    // The splat primitives themselves are POINTS, and compression takes them
+    // only when `CompressionOptions::allow_points` asks for it -- the
+    // extension's own text covers triangle-shaped connectivity, so a
+    // compressed splat sits outside it and is the caller's choice to write.
     //
     // This covers the base extension alone. The compression extensions built
     // on top of it -- which the specification anticipates and which will carry
@@ -331,6 +348,109 @@ impl ExtensionHandler for BinaryFreeExtension {
     }
 }
 
+/// Animation pointers may target any mutable glTF property, including the
+/// binary collections Draco-only output compacts. Those targets are checked
+/// before a transform; pointers into stable collections need no remapping.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AnimationPointerExtension;
+impl ExtensionHandler for AnimationPointerExtension {
+    fn name(&self) -> &'static str {
+        KHR_ANIMATION_POINTER
+    }
+
+    fn allows_binary_transform(&self) -> bool {
+        true
+    }
+
+    fn collect_binary_references(
+        &self,
+        document: &Document,
+        _accessors: &mut [bool],
+        _buffer_views: &mut [bool],
+    ) -> Result<()> {
+        for extension in animation_pointer_extensions(document.as_json()) {
+            let pointer = extension
+                .get("pointer")
+                .and_then(JsonRef::as_str)
+                .ok_or_else(|| {
+                    Error::Extension(
+                        "KHR_animation_pointer pointer is missing or is not a string".into(),
+                    )
+                })?;
+            if pointer.is_empty() {
+                return Err(Error::Extension(
+                    "KHR_animation_pointer target must point to an asset property; the empty JSON Pointer selects the asset root".into(),
+                ));
+            }
+            if !is_valid_json_pointer(pointer) {
+                return Err(Error::Extension(format!(
+                    "KHR_animation_pointer target {pointer:?} is not a valid JSON Pointer"
+                )));
+            }
+            if let Some(collection) = binary_collection_targeted_by(pointer) {
+                return Err(Error::Extension(format!(
+                    "cannot preserve KHR_animation_pointer target {pointer:?} through Draco-only output: /{collection} is compacted"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn animation_pointer_extensions(root: JsonRef<'_>) -> Vec<JsonRef<'_>> {
+    let mut extensions = Vec::new();
+    for animation in root
+        .get("animations")
+        .and_then(JsonRef::as_array)
+        .unwrap_or_default()
+    {
+        for channel in animation
+            .get("channels")
+            .and_then(JsonRef::as_array)
+            .unwrap_or_default()
+        {
+            if let Some(extension) = channel
+                .get("target")
+                .and_then(|target| target.get("extensions"))
+                .and_then(|extensions| extensions.get(KHR_ANIMATION_POINTER))
+            {
+                extensions.push(extension);
+            }
+        }
+    }
+    extensions
+}
+
+fn is_valid_json_pointer(pointer: &str) -> bool {
+    // RFC 6901 permits the empty pointer to identify the whole JSON document.
+    if pointer.is_empty() {
+        return true;
+    }
+    let Some(tokens) = pointer.strip_prefix('/') else {
+        return false;
+    };
+    tokens.split('/').all(|token| {
+        let mut characters = token.chars();
+        while let Some(character) = characters.next() {
+            if character == '~' && !matches!(characters.next(), Some('0' | '1')) {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+fn binary_collection_targeted_by(pointer: &str) -> Option<&'static str> {
+    let token = pointer.strip_prefix('/')?.split('/').next()?;
+    match token {
+        "accessors" => Some("accessors"),
+        "bufferViews" => Some("bufferViews"),
+        // Draco-only compaction consolidates every buffer into buffers[0].
+        "buffers" => Some("buffers"),
+        _ => None,
+    }
+}
+
 /// Resolved binary resources indexed by glTF buffer index.
 #[derive(Clone, Debug, Default)]
 pub struct ResourceStore {
@@ -534,33 +654,11 @@ impl ExtensionHandler for DracoExtension {
         _accessors: &mut [bool],
         buffer_views: &mut [bool],
     ) -> Result<()> {
-        if buffer_views.is_empty() {
-            return Ok(());
-        }
-        for mesh in document.meshes() {
-            for primitive in mesh
-                .value()
-                .get("primitives")
-                .and_then(JsonRef::as_array)
-                .unwrap_or_default()
-            {
-                let Some(extension) = primitive
-                    .get("extensions")
-                    .and_then(|value| value.get(KHR_DRACO_MESH_COMPRESSION))
-                else {
-                    continue;
-                };
-                let index = extension
-                    .get("bufferView")
-                    .and_then(JsonRef::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .filter(|index| *index < buffer_views.len())
-                    .ok_or_else(|| Error::Extension("Draco bufferView is invalid".into()))?;
-                buffer_views[index] = true;
-            }
-        }
-        Ok(())
+        collect_draco_views(document, buffer_views, |primitive| {
+            primitive.get("extensions")?.get(KHR_DRACO_MESH_COMPRESSION)
+        })
     }
+
     #[cfg(feature = "write")]
     fn remap_binary_references(
         &self,
@@ -568,32 +666,11 @@ impl ExtensionHandler for DracoExtension {
         _accessors: &[Option<usize>],
         buffer_views: &[Option<usize>],
     ) -> Result<()> {
-        if buffer_views.is_empty() {
-            return Ok(());
-        }
-        let Some(meshes) = document
-            .as_value_mut()
-            .get_mut("meshes")
-            .and_then(Value::as_array_mut)
-        else {
-            return Ok(());
-        };
-        for mesh in meshes {
-            let Some(primitives) = mesh.get_mut("primitives").and_then(Value::as_array_mut) else {
-                continue;
-            };
-            for primitive in primitives {
-                let Some(value) = primitive
-                    .get_mut("extensions")
-                    .and_then(|value| value.get_mut(KHR_DRACO_MESH_COMPRESSION))
-                    .and_then(|value| value.get_mut("bufferView"))
-                else {
-                    continue;
-                };
-                remap_reference(value, buffer_views, "Draco bufferView")?;
-            }
-        }
-        Ok(())
+        remap_draco_views(document, buffer_views, |primitive| {
+            primitive
+                .get_mut("extensions")?
+                .get_mut(KHR_DRACO_MESH_COMPRESSION)
+        })
     }
     fn validate(
         &self,
@@ -664,6 +741,67 @@ impl ExtensionHandler for DracoExtension {
     }
 }
 
+#[cfg(feature = "write")]
+pub(crate) fn collect_draco_views(
+    document: &Document,
+    buffer_views: &mut [bool],
+    extension: impl for<'a> Fn(JsonRef<'a>) -> Option<JsonRef<'a>>,
+) -> Result<()> {
+    if buffer_views.is_empty() {
+        return Ok(());
+    }
+    for mesh in document.meshes() {
+        for primitive in mesh
+            .value()
+            .get("primitives")
+            .and_then(JsonRef::as_array)
+            .unwrap_or_default()
+        {
+            let Some(extension) = extension(primitive) else {
+                continue;
+            };
+            let index = extension
+                .get("bufferView")
+                .and_then(JsonRef::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|index| *index < buffer_views.len())
+                .ok_or_else(|| Error::Extension("Draco bufferView is invalid".into()))?;
+            buffer_views[index] = true;
+        }
+    }
+    Ok(())
+}
+#[cfg(feature = "write")]
+pub(crate) fn remap_draco_views(
+    document: &mut Document,
+    buffer_views: &[Option<usize>],
+    extension: impl Fn(&mut Value) -> Option<&mut Value>,
+) -> Result<()> {
+    if buffer_views.is_empty() {
+        return Ok(());
+    }
+    let Some(meshes) = document
+        .as_value_mut()
+        .get_mut("meshes")
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    for mesh in meshes {
+        let Some(primitives) = mesh.get_mut("primitives").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for primitive in primitives {
+            let Some(value) = extension(primitive).and_then(|value| value.get_mut("bufferView"))
+            else {
+                continue;
+            };
+            remap_reference(value, buffer_views, "Draco bufferView")?;
+        }
+    }
+    Ok(())
+}
+
 fn remap_reference(value: &mut Value, map: &[Option<usize>], kind: &str) -> Result<()> {
     let old = value
         .as_u64()
@@ -720,6 +858,10 @@ impl Default for ExtensionRegistry {
         registry
             .register(DracoExtension)
             .expect("built-in extension names are unique");
+        #[cfg(feature = "draco-point-cloud-decode")]
+        registry
+            .register(crate::splat_draco::SplatDracoExtension)
+            .expect("built-in extension names are unique");
         // Everything below exists to answer one question — may a binary
         // transform touch this document — which a build that cannot write one
         // never asks. Registering them there would put twenty handlers into a
@@ -732,6 +874,9 @@ impl Default for ExtensionRegistry {
                 .expect("built-in extension names are unique");
             registry
                 .register(StructuralMetadataExtension)
+                .expect("built-in extension names are unique");
+            registry
+                .register(AnimationPointerExtension)
                 .expect("built-in extension names are unique");
             for name in BINARY_FREE_EXTENSIONS {
                 registry

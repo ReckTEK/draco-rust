@@ -3,6 +3,10 @@
 Lossless glTF 2.0 and pinned 2.1-draft scene handling with optional
 `KHR_draco_mesh_compression` geometry.
 
+```toml
+draco-gltf = "0.11"
+```
+
 ```rust,no_run
 use draco_gltf::{MeshIndex, PrimitiveIndex};
 
@@ -47,9 +51,12 @@ let glb = scene.to_bytes(OutputFormat::GlbV2)?;
 # Ok::<(), draco_gltf::Error>(())
 ```
 
-Raw writing preserves profile-valid glTF 2.1 scalar storage such as `f16`,
-`f64`, `i64`, and `u64`. Draco encoding never normalizes or casts unsupported
-types: it returns a typed error instead. Primitive writes are atomic, do not
+Raw writing preserves the types and normalization allowed by the selected
+profile and a required `KHR_mesh_quantization` declaration. `from_geometry`
+declares that extension when the supplied geometry requires it. The pinned
+draft rejects proposed `f16`, `f64`, `i32`, `i64`, and `u64` storage during
+strict validation and primitive reads and writes. Draco encoding reports
+unsupported layouts with an error. Primitive writes are atomic, do not
 mutate shared accessors in place, and preserve material, extras, morph targets
 with compatible counts, and unrelated extensions. Generated `POSITION`
 accessors include exact `min`/`max` bounds for every supported scalar type.
@@ -74,6 +81,58 @@ by the caller and resource limits.
 - `write`: raw geometry construction and document mutation.
 - `draco-encode`: Draco writing; depends on `write` and `draco-decode`.
 - `full`: the default complete profile.
+
+With `draco-encode`, `CompressionOptions::allow_points` opts into compressing
+`POINTS` primitives through Draco's point-cloud coder. The point-cloud ordering
+and prediction options apply on that path; primitives with morph targets are
+not supported. `KHR_gaussian_splatting` attributes are read as generic geometry
+attributes with the extension's component types and shapes checked.
+
+Set `CompressionOptions::position_quantization_grid` together with
+`QuantizationBits::position` to encode separate primitives with the same 3D
+POSITION origin and range.
+
+For an explicitly opted-in splat point cloud, set
+`CompressionOptions::gaussian_splat_quantization` to override the shared
+`generic` bit count for Float32 scale, opacity and spherical harmonics (SH).
+Set SH rules by degree and override individual coefficients when needed.
+
+```rust
+use draco_gltf::{CompressionOptions, ShCoefficientQuantization, ShQuantization};
+
+let mut options = CompressionOptions::default();
+options.allow_points = true; // POINTS under KHR_draco_mesh_compression is opt-in.
+options.quantization.position = Some(14);
+let splat = &mut options.gaussian_splat_quantization;
+splat.rotation_bits = Some(10); // Optional: None preserves Float32 rotation.
+splat.scale_bits = Some(10);
+splat.opacity_bits = Some(8);
+splat.sh_degrees = [10, 8, 7, 6].map(|bits| Some(ShQuantization::Bits(bits)));
+splat.sh_degrees[0] = Some(ShQuantization::CenteredOnZero { bits: 10, max_abs: 0.25 });
+splat.set_sh_coefficient(
+    "KHR_gaussian_splatting:SH_DEGREE_2_COEF_3",
+    Some(ShCoefficientQuantization::Preserve),
+).expect("valid SH semantic");
+```
+
+`CenteredOnZero` guarantees exact decoded zero on a successful encode.
+Use a `max_abs` covering all the coefficients the rule applies to. Values
+outside the resulting grid are clamped. `ShQuantization::Grid` takes explicit
+RGB origins, range and bits. A coefficient can override the degree with its
+own bit count or retain its source precision. An unset coefficient inherits
+its degree rule, and an unset degree inherits `quantization.generic`.
+
+Integer splat accessors always retain their source precision. Float32 rotation
+quaternions also retain their precision by default, and can be quantized
+explicitly with `rotation_bits`. `KHR_gaussian_splatting` point clouds default
+to the sequential coder in auto mode; forcing KD-tree with an unquantized
+Float32 rotation returns an error unless `rotation_bits` is set. Quantized
+Float32 opacity uses the source range when possible and falls back to a
+`[0, 1]` grid when needed to keep decoded opacity within that interval.
+
+These settings do not enable point-cloud compression by themselves. The
+`allow_points` opt-in remains required because the Draco glTF extension
+specifies triangle primitives, not `POINTS`.
 
 Use `default-features = false, features = ["read", "draco-decode"]` for a
 small Draco-capable reader. Add `strict-validation` when opening untrusted

@@ -31,6 +31,23 @@ for (let mesh = 0; mesh < asset.meshCount(); mesh++) {
 }
 ```
 
+The reader uses Draco decode ceilings well above the largest checked assets.
+Pass a third argument to set the per-stream ceilings:
+
+```js
+const asset = new GltfAsset(glbBytes, "2.0", {
+  max_points: 4_000_000,
+  max_faces: 8_000_000,
+  max_decoded_bytes: 256 * 1024 * 1024,
+});
+```
+
+The same object is the fourth argument to `GltfAsset.withResources`. Defaults
+are 256,000,000 points for point-cloud streams, 512,000,000 faces, and 2 GiB of
+decoded attribute bytes. `threads` is accepted for API parity, but this
+WebAssembly build decodes on one thread. The release reader omits the optional
+point-cloud decoder; the writer build and converter include it.
+
 For a `.gltf` with external files, pass the files by URI:
 `GltfAsset.withResources(jsonBytes, { "scene.bin": binBytes }, "2.0")`.
 `readPrimitives(pairs)` reads many primitives in one call, and
@@ -56,6 +73,15 @@ const summary = await pool.inspect(glbBytes); // what inspect_gltf returns
 pool.dispose();
 ```
 
+`pool.read` accepts the same settings as `decode_options` alongside its
+`resources` and `profile`:
+
+```js
+const { json, meshes } = await pool.read(glbBytes, {
+  decode_options: { max_points: 4_000_000 },
+});
+```
+
 A `.gltf` with external files takes them as `pool.read(jsonBytes, { resources })`,
 the way `GltfAsset.withResources` does, and `profile` picks `"2.0"` or `"2.1"`.
 
@@ -72,3 +98,82 @@ For loading from a CDN or in Node, see the
 `init` options apply, with this package's `index_bg.wasm` files.
 
 Licensed under Apache-2.0.
+
+## Writing Draco
+
+Import the writer entry for geometry writes and Draco encoding:
+
+```js
+import init, { GltfAsset } from "@draco-rust/gltf/writer";
+
+await init();
+const asset = new GltfAsset(glbBytes, "2.0");
+asset.compressPrimitive(0, 0, 5, 5, 14, 10, 12, 10, 12, 0, {
+  position_quantization_grid: { origin: [0, 0, 0], range: 100 },
+  max_output_bytes: 64 * 1024 * 1024,
+});
+const compressed = asset.glb(2);
+```
+
+`compressPrimitive` keeps its positional arguments: mesh, primitive, encoding
+speed, decoding speed, position/normal/texture-coordinate/color/generic bits,
+and method (`0` auto, `1` sequential, `2` EdgeBreaker for meshes or KD-tree for
+point clouds). The final options object
+is optional. It accepts `encoding_speed`, `decoding_speed`, `position_bits`,
+`normal_bits`, `texcoord_bits`, `color_bits`, `generic_bits`,
+`encoding_method`, `fallback`, `max_output_bytes`,
+`position_quantization_grid`, `compress_splats`, `allow_points`, `spatial_point_order`,
+`point_order_search`, `prediction_search`, and `gaussian_splat_quantization`.
+When an option also has a
+positional argument, the object value wins. `fallback: true` retains ordinary
+geometry alongside Draco. `max_output_bytes` caps the final resolved buffers.
+
+`GeometryWriteOptions.useDraco(encodingSpeed, decodingSpeed, fallback, options)`
+accepts the other settings above; its positional `fallback` argument selects
+the storage mode, so do not pass `fallback` in that options object.
+`position_quantization_grid` takes a three-number
+`origin` and finite positive `range`, and requires position bits.
+
+### Gaussian splat compression
+
+For a `POINTS` primitive already declaring `KHR_gaussian_splatting`,
+set `compress_splats: true` to write the nested
+`TEST_gaussian_splatting_compression_draco` extension. This mode requires
+`fallback: false`. Indexed input expands into one splat per index,
+including repeated indices.
+`spatial_point_order` and `point_order_search` can change the decoded point
+order. Point-cloud search options have no effect on triangle meshes.
+
+Pass the options object to `compressPrimitive` on the existing document:
+
+```js
+const splatOptions = {
+  compress_splats: true,
+  position_bits: 14,
+  gaussian_splat_quantization: {
+    rotation_bits: 10,
+    scale_bits: 10,
+    opacity_bits: 8,
+    sh_degrees: [{ bits: 10, max_abs: 0.25 }, 8, 7, 6],
+    sh_coefficients: {
+      'KHR_gaussian_splatting:SH_DEGREE_2_COEF_3': 'preserve',
+    },
+  },
+};
+```
+
+`allow_points` selects legacy point-cloud output for compatibility with
+existing callers. It writes `POINTS` under `KHR_draco_mesh_compression`,
+whose specification covers triangle primitives.
+
+An SH degree rule can be a bit count, `'preserve'`, `{ bits, max_abs }` for a
+grid that decodes zero exactly, or `{ bits, origin, range }` for an explicit
+RGB grid. Values outside the grid are clamped. Coefficient overrides accept a
+bit count or `'preserve'`. An omitted or `null` rule inherits the degree
+setting or `generic_bits`. Integer splat attributes always retain their precision. Float32 rotation also
+retains its precision by default, and can be quantized explicitly with
+`rotation_bits`. `KHR_gaussian_splatting` point clouds use sequential in auto
+mode; forcing KD-tree with an unquantized Float32 rotation is rejected unless
+`rotation_bits` is set. Quantized Float32 opacity uses the source range when
+possible and falls back to a `[0, 1]` grid when needed to keep decoded opacity
+within that interval.

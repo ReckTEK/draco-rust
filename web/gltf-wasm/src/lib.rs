@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 #[cfg(feature = "accessors")]
 use draco_gltf::AccessorData;
 use draco_gltf::{
-    parse, parse_with_options, Document, DracoDecodeOptions, ExtensionRegistry, Import,
-    OutputFormat, ResourceLimits, ResourceResolver, ValidationProfile,
+    parse_with_options, Document, DracoDecodeOptions, ExtensionRegistry, Import, OutputFormat,
+    ResourceLimits, ResourceResolver, ValidationProfile,
 };
 #[cfg(feature = "read")]
 use draco_gltf::{ComponentType, PackedAttribute, PackedIndices, PrimitiveIndex, PrimitiveMode};
 #[cfg(feature = "draco-encode")]
-use draco_gltf::{CompressionOptions, GeometryEncoding, MeshIndex, QuantizationBits};
+use draco_gltf::{
+    CompressionMode, CompressionOptions, GaussianSplatQuantization, GeometryEncoding, MeshIndex,
+    PositionQuantizationGrid, QuantizationBits, ShCoefficientQuantization, ShQuantization,
+};
 use js_sys::{Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 
@@ -66,6 +69,335 @@ impl ResourceResolver for BrowserResourceResolver {
 
 fn wasm_error(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
+}
+
+fn option_property(object: &Object, name: &str) -> Result<Option<JsValue>, JsValue> {
+    let value = Reflect::get(object, &JsValue::from_str(name))?;
+    Ok((!value.is_undefined()).then_some(value))
+}
+
+fn option_u64(object: &Object, name: &str) -> Result<Option<u64>, JsValue> {
+    let Some(value) = option_property(object, name)? else {
+        return Ok(None);
+    };
+    let Some(number) = value.as_f64() else {
+        return Err(JsValue::from_str(&format!(
+            "{name} must be a safe non-negative integer"
+        )));
+    };
+    if !number.is_finite()
+        || number.fract() != 0.0
+        || !(0.0..=9_007_199_254_740_991.0).contains(&number)
+    {
+        return Err(JsValue::from_str(&format!(
+            "{name} must be a safe non-negative integer"
+        )));
+    }
+    Ok(Some(number as u64))
+}
+
+fn decode_options_from_js(value: Option<Object>) -> Result<DracoDecodeOptions, JsValue> {
+    let Some(object) = value else {
+        return Ok(DracoDecodeOptions::default());
+    };
+    let mut options = DracoDecodeOptions::default();
+    let mut limits = options.limits;
+    if let Some(value) = option_u64(&object, "max_points")? {
+        limits.max_points = value;
+    }
+    if let Some(value) = option_u64(&object, "max_faces")? {
+        limits.max_faces = value;
+    }
+    if let Some(value) = option_u64(&object, "max_decoded_bytes")? {
+        limits.max_decoded_bytes = value;
+    }
+    options.limits = limits;
+    if let Some(value) = option_u64(&object, "threads")? {
+        options.threads = i32::try_from(value)
+            .map_err(|_| JsValue::from_str("threads must fit in a non-negative 32-bit integer"))?;
+    }
+    Ok(options)
+}
+
+#[cfg(feature = "draco-encode")]
+fn option_bool(object: &Object, name: &str) -> Result<Option<bool>, JsValue> {
+    let Some(value) = option_property(object, name)? else {
+        return Ok(None);
+    };
+    value
+        .as_bool()
+        .map(Some)
+        .ok_or_else(|| JsValue::from_str(&format!("{name} must be a boolean")))
+}
+
+#[cfg(feature = "draco-encode")]
+fn option_u8(object: &Object, name: &str) -> Result<Option<u8>, JsValue> {
+    option_u64(object, name)?
+        .map(|value| {
+            u8::try_from(value)
+                .map_err(|_| JsValue::from_str(&format!("{name} must fit in an unsigned byte")))
+        })
+        .transpose()
+}
+
+#[cfg(feature = "draco-encode")]
+fn option_i32(object: &Object, name: &str) -> Result<Option<i32>, JsValue> {
+    option_u64(object, name)?
+        .map(|value| {
+            i32::try_from(value).map_err(|_| {
+                JsValue::from_str(&format!("{name} must fit in a non-negative 32-bit integer"))
+            })
+        })
+        .transpose()
+}
+
+#[cfg(feature = "draco-encode")]
+fn position_grid_from_js(value: JsValue) -> Result<Option<PositionQuantizationGrid>, JsValue> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let (origin, range) = grid_from_js(value, "position_quantization_grid")?;
+    Ok(Some(PositionQuantizationGrid { origin, range }))
+}
+
+#[cfg(feature = "draco-encode")]
+fn grid_from_js(value: JsValue, name: &str) -> Result<([f32; 3], f32), JsValue> {
+    if !value.is_object() {
+        return Err(wasm_error(format_args!("{name} must be a grid object")));
+    }
+    let object = Object::from(value);
+    let origin = Reflect::get(&object, &JsValue::from_str("origin"))?;
+    if !origin.is_object() {
+        return Err(wasm_error(format_args!(
+            "{name}.origin must be a three-item array"
+        )));
+    }
+    let origin = js_sys::Array::from(&origin);
+    if origin.length() != 3 {
+        return Err(wasm_error(format_args!(
+            "{name}.origin must contain three numbers"
+        )));
+    }
+    let mut components = [0.0; 3];
+    for (index, value) in origin.iter().enumerate() {
+        let Some(number) = value.as_f64() else {
+            return Err(wasm_error(format_args!(
+                "{name}.origin must contain three numbers"
+            )));
+        };
+        components[index] = number as f32;
+    }
+    let range = Reflect::get(&object, &JsValue::from_str("range"))?
+        .as_f64()
+        .map(|value| value as f32)
+        .ok_or_else(|| wasm_error(format_args!("{name}.range must be a number")))?;
+    Ok((components, range))
+}
+
+#[cfg(feature = "draco-encode")]
+fn sh_coefficient_from_js(value: JsValue) -> Result<Option<ShCoefficientQuantization>, JsValue> {
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    if value.as_string().as_deref() == Some("preserve") {
+        return Ok(Some(ShCoefficientQuantization::Preserve));
+    }
+    if let Some(bits) = value.as_f64() {
+        if bits.fract() == 0.0 && (1.0..=30.0).contains(&bits) {
+            return Ok(Some(ShCoefficientQuantization::Bits(bits as u8)));
+        }
+        return Err(JsValue::from_str(
+            "SH quantization bits must be an integer in 1..=30",
+        ));
+    }
+    Err(JsValue::from_str("expected an SH bit count or 'preserve'"))
+}
+
+#[cfg(feature = "draco-encode")]
+fn sh_quantization_from_js(value: JsValue) -> Result<Option<ShQuantization>, JsValue> {
+    if !value.is_object() || value.is_null() || js_sys::Array::is_array(&value) {
+        return sh_coefficient_from_js(value).map(|rule| rule.map(ShQuantization::from));
+    }
+    let grid = Object::from(value);
+    let bits = option_u8(&grid, "bits")?
+        .filter(|bits| (1..=30).contains(bits))
+        .ok_or_else(|| JsValue::from_str("SH grid requires bits in 1..=30"))?;
+    if let Some(value) = option_property(&grid, "max_abs")? {
+        if option_property(&grid, "origin")?.is_some() || option_property(&grid, "range")?.is_some()
+        {
+            return Err(JsValue::from_str(
+                "SH grid max_abs cannot be combined with origin or range",
+            ));
+        }
+        let max_abs = value
+            .as_f64()
+            .map(|value| value as f32)
+            .filter(|&value| value.is_finite() && value > 0.0)
+            .ok_or_else(|| {
+                JsValue::from_str("SH grid max_abs must be finite and positive in Float32")
+            })?;
+        if bits < 2 {
+            return Err(JsValue::from_str(
+                "SH grid centered on zero requires at least 2 bits",
+            ));
+        }
+        return Ok(Some(ShQuantization::CenteredOnZero { bits, max_abs }));
+    }
+    let (origin, range) = grid_from_js(grid.into(), "SH grid")?;
+    Ok(Some(ShQuantization::Grid {
+        bits,
+        origin,
+        range,
+    }))
+}
+
+#[cfg(feature = "draco-encode")]
+fn splat_quantization_from_js(value: JsValue) -> Result<GaussianSplatQuantization, JsValue> {
+    if !value.is_object() || js_sys::Array::is_array(&value) {
+        return Err(JsValue::from_str(
+            "gaussian_splat_quantization must be an object",
+        ));
+    }
+    let object = Object::from(value);
+    let mut options = GaussianSplatQuantization::default();
+    for name in Object::keys(&object).iter() {
+        let name = name.as_string().unwrap_or_default();
+        match name.as_str() {
+            "rotation_bits" | "scale_bits" | "opacity_bits" => {
+                let bits = option_u8(&object, &name)?;
+                if bits.is_some_and(|bits| !(1..=30).contains(&bits)) {
+                    return Err(wasm_error(format_args!("{name} must be in 1..=30")));
+                }
+                match name.as_str() {
+                    "rotation_bits" => options.rotation_bits = bits,
+                    "scale_bits" => options.scale_bits = bits,
+                    _ => options.opacity_bits = bits,
+                }
+            }
+            "sh_degrees" => {
+                let value = Reflect::get(&object, &name.into())?;
+                if !js_sys::Array::is_array(&value) {
+                    return Err(JsValue::from_str("sh_degrees must be an array"));
+                }
+                let degrees = js_sys::Array::from(&value);
+                if degrees.length() > 4 {
+                    return Err(JsValue::from_str(
+                        "sh_degrees accepts only degrees 0 through 3",
+                    ));
+                }
+                for (slot, rule) in options.sh_degrees.iter_mut().zip(degrees.iter()) {
+                    *slot = sh_quantization_from_js(rule)?;
+                }
+            }
+            "sh_coefficients" => {
+                let value = Reflect::get(&object, &name.into())?;
+                if !value.is_object() || js_sys::Array::is_array(&value) {
+                    return Err(JsValue::from_str(
+                        "sh_coefficients must be an object keyed by glTF semantic",
+                    ));
+                }
+                for entry in Object::entries(&Object::from(value)).iter() {
+                    let pair = js_sys::Array::from(&entry);
+                    let semantic = pair.get(0).as_string().unwrap_or_default();
+                    options
+                        .set_sh_coefficient(&semantic, sh_coefficient_from_js(pair.get(1))?)
+                        .map_err(wasm_error)?;
+                }
+            }
+            _ => {
+                return Err(wasm_error(format_args!(
+                    "unknown Gaussian splat quantization option {name}"
+                )))
+            }
+        }
+    }
+    Ok(options)
+}
+
+#[cfg(feature = "draco-encode")]
+fn apply_compression_options(
+    options: &mut CompressionOptions,
+    value: Option<Object>,
+    allow_mode: bool,
+) -> Result<(), JsValue> {
+    let Some(object) = value else {
+        return Ok(());
+    };
+    if let Some(value) = option_u8(&object, "encoding_speed")? {
+        options.encoding_speed = value;
+    }
+    if let Some(value) = option_u8(&object, "decoding_speed")? {
+        options.decoding_speed = value;
+    }
+    for (name, option) in [
+        ("position_bits", &mut options.quantization.position),
+        ("normal_bits", &mut options.quantization.normal),
+        ("texcoord_bits", &mut options.quantization.tex_coord),
+        ("color_bits", &mut options.quantization.color),
+        ("generic_bits", &mut options.quantization.generic),
+    ] {
+        if let Some(value) = option_u8(&object, name)? {
+            *option = (value > 0).then_some(value);
+        }
+    }
+    if let Some(value) = option_i32(&object, "encoding_method")? {
+        options.encoding_method = value;
+    }
+    if let Some(value) = option_property(&object, "fallback")? {
+        if !allow_mode {
+            return Err(JsValue::from_str(
+                "fallback is set by the useDraco fallback argument",
+            ));
+        }
+        options.mode = if value
+            .as_bool()
+            .ok_or_else(|| JsValue::from_str("fallback must be a boolean"))?
+        {
+            CompressionMode::Fallback
+        } else {
+            CompressionMode::DracoOnly
+        };
+    }
+    if let Some(value) = option_property(&object, "max_output_bytes")? {
+        options.max_output_bytes = if value.is_null() {
+            None
+        } else {
+            let Some(value) = value.as_f64() else {
+                return Err(JsValue::from_str(
+                    "max_output_bytes must be a safe non-negative integer or null",
+                ));
+            };
+            if !value.is_finite()
+                || value.fract() != 0.0
+                || !(0.0..=9_007_199_254_740_991.0).contains(&value)
+            {
+                return Err(JsValue::from_str(
+                    "max_output_bytes must be a safe non-negative integer or null",
+                ));
+            }
+            Some(usize::try_from(value as u64).map_err(|_| {
+                JsValue::from_str("max_output_bytes exceeds this platform's address space")
+            })?)
+        };
+    }
+    if let Some(value) = option_property(&object, "position_quantization_grid")? {
+        options.position_quantization_grid = position_grid_from_js(value)?;
+    }
+    if let Some(value) = option_property(&object, "gaussian_splat_quantization")? {
+        options.gaussian_splat_quantization = splat_quantization_from_js(value)?;
+    }
+    for (name, option) in [
+        ("allow_points", &mut options.allow_points),
+        ("compress_splats", &mut options.compress_splats),
+        ("spatial_point_order", &mut options.spatial_point_order),
+        ("point_order_search", &mut options.point_order_search),
+        ("prediction_search", &mut options.prediction_search),
+    ] {
+        if let Some(value) = option_bool(&object, name)? {
+            *option = value;
+        }
+    }
+    Ok(())
 }
 
 fn profile(name: &str) -> Result<ValidationProfile, JsValue> {
@@ -180,9 +512,10 @@ fn summary_to_js(summary: AssetSummary) -> JsValue {
 }
 
 #[cfg(feature = "draco-encode")]
-fn compression_report_to_js(report: draco_gltf::CompressionReport) -> JsValue {
+fn compression_report_to_js(report: draco_gltf::CompressionReport, points: bool) -> JsValue {
     let method = match report.encoding_method {
         0 => "sequential".to_string(),
+        1 if points => "kd-tree".to_string(),
         1 => "edgebreaker".to_string(),
         other => format!("method {other}"),
     };
@@ -265,13 +598,26 @@ pub fn inspect_gltf(data: &[u8]) -> JsValue {
 impl GltfAsset {
     /// Opens JSON glTF or GLB v2/v3 with embedded or data-URI resources.
     #[wasm_bindgen(constructor)]
-    pub fn new(data: &[u8], validation_profile: &str) -> Result<GltfAsset, JsValue> {
-        parse(data, profile(validation_profile)?)
-            .map(|import| Self {
-                import,
-                resolver: BrowserResourceResolver::default(),
-            })
-            .map_err(wasm_error)
+    pub fn new(
+        data: &[u8],
+        validation_profile: &str,
+        decode_options: Option<Object>,
+    ) -> Result<GltfAsset, JsValue> {
+        let decode_options = decode_options_from_js(decode_options)?;
+        parse_with_options(
+            data,
+            None,
+            None,
+            &ResourceLimits::default(),
+            &decode_options,
+            profile(validation_profile)?,
+            &ExtensionRegistry::default(),
+        )
+        .map(|import| Self {
+            import,
+            resolver: BrowserResourceResolver::default(),
+        })
+        .map_err(wasm_error)
     }
 
     /// Opens a document with an explicit URI-to-`Uint8Array` resource map.
@@ -280,14 +626,16 @@ impl GltfAsset {
         data: &[u8],
         resources: JsValue,
         validation_profile: &str,
+        decode_options: Option<Object>,
     ) -> Result<GltfAsset, JsValue> {
         let resolver = browser_resources(resources)?;
+        let decode_options = decode_options_from_js(decode_options)?;
         parse_with_options(
             data,
             None,
             Some(&resolver),
             &ResourceLimits::default(),
-            &DracoDecodeOptions::default(),
+            &decode_options,
             profile(validation_profile)?,
             &ExtensionRegistry::default(),
         )
@@ -417,7 +765,7 @@ impl GltfAsset {
         geometry: &PackedGeometry,
         options: &GeometryWriteOptions,
     ) -> Result<(), JsValue> {
-        let geometry = geometry.to_inner(ValidationProfile::Gltf21Draft)?;
+        let geometry = geometry.to_inner()?;
         self.import
             .write_primitive(
                 PrimitiveIndex::new(draco_gltf::MeshIndex(mesh), primitive),
@@ -437,7 +785,7 @@ impl GltfAsset {
         geometry: &PackedGeometry,
         options: &GeometryWriteOptions,
     ) -> Result<usize, JsValue> {
-        let geometry = geometry.to_inner(ValidationProfile::Gltf21Draft)?;
+        let geometry = geometry.to_inner()?;
         self.import
             .push_primitive(draco_gltf::MeshIndex(mesh), &geometry, options.inner)
             .map(|index| index.primitive)
@@ -453,7 +801,7 @@ impl GltfAsset {
         options: &GeometryWriteOptions,
     ) -> Result<GltfAsset, JsValue> {
         let profile = profile(validation_profile)?;
-        let geometry = geometry.to_inner(profile)?;
+        let geometry = geometry.to_inner()?;
         Import::from_geometry(&geometry, profile, options.inner)
             .map(|import| Self {
                 import,
@@ -611,27 +959,30 @@ impl GltfAsset {
         color_bits: u8,
         generic_bits: u8,
         encoding_method: u8,
+        options_js: Option<Object>,
     ) -> Result<JsValue, JsValue> {
         let bits = |value: u8| (value > 0).then_some(value);
+        let mut options = CompressionOptions::default();
+        options.encoding_speed = encoding_speed;
+        options.decoding_speed = decoding_speed;
+        options.quantization = QuantizationBits {
+            position: bits(position_bits),
+            normal: bits(normal_bits),
+            tex_coord: bits(texcoord_bits),
+            color: bits(color_bits),
+            generic: bits(generic_bits),
+        };
+        options.encoding_method = i32::from(encoding_method);
+        apply_compression_options(&mut options, options_js, true)?;
+        let mesh = MeshIndex(mesh);
+        let points = self
+            .import
+            .document()
+            .primitive(mesh, primitive)
+            .is_some_and(|source| source.mode() == PrimitiveMode::Points.to_gltf());
         self.import
-            .compress_primitive(
-                MeshIndex(mesh),
-                primitive,
-                CompressionOptions {
-                    encoding_speed,
-                    decoding_speed,
-                    quantization: QuantizationBits {
-                        position: bits(position_bits),
-                        normal: bits(normal_bits),
-                        tex_coord: bits(texcoord_bits),
-                        color: bits(color_bits),
-                        generic: bits(generic_bits),
-                    },
-                    encoding_method: i32::from(encoding_method),
-                    ..CompressionOptions::default()
-                },
-            )
-            .map(compression_report_to_js)
+            .compress_primitive(mesh, primitive, options)
+            .map(|report| compression_report_to_js(report, points))
             .map_err(wasm_error)
     }
 }
@@ -734,7 +1085,8 @@ impl PackedGeometry {
 
     /// Validates this value for glTF 2.0 or the pinned 2.1 profile.
     pub fn validate(&self, validation_profile: &str) -> Result<(), JsValue> {
-        self.to_inner(profile(validation_profile)?).map(|_| ())
+        let profile = profile(validation_profile)?;
+        self.to_inner()?.validate(profile).map_err(wasm_error)
     }
 
     /// Returns the glTF primitive mode code.
@@ -849,15 +1201,9 @@ impl PackedGeometry {
         }
     }
 
-    fn to_inner(&self, profile: ValidationProfile) -> Result<draco_gltf::PackedGeometry, JsValue> {
-        let geometry = draco_gltf::PackedGeometry::new(
-            self.mode,
-            self.attributes.clone(),
-            self.indices.clone(),
-        )
-        .map_err(wasm_error)?;
-        geometry.validate(profile).map_err(wasm_error)?;
-        Ok(geometry)
+    fn to_inner(&self) -> Result<draco_gltf::PackedGeometry, JsValue> {
+        draco_gltf::PackedGeometry::new(self.mode, self.attributes.clone(), self.indices.clone())
+            .map_err(wasm_error)
     }
 
     fn attribute(&self, index: usize) -> Result<&PackedAttribute, JsValue> {
@@ -887,17 +1233,24 @@ impl GeometryWriteOptions {
     /// Selects Draco-only or Draco-with-fallback storage.
     #[cfg(feature = "draco-encode")]
     #[wasm_bindgen(js_name = useDraco)]
-    pub fn use_draco(&mut self, encoding_speed: u8, decoding_speed: u8, fallback: bool) {
-        self.inner.encoding = GeometryEncoding::Draco(draco_gltf::CompressionOptions {
-            encoding_speed,
-            decoding_speed,
-            mode: if fallback {
-                draco_gltf::CompressionMode::Fallback
-            } else {
-                draco_gltf::CompressionMode::DracoOnly
-            },
-            ..draco_gltf::CompressionOptions::default()
-        });
+    pub fn use_draco(
+        &mut self,
+        encoding_speed: u8,
+        decoding_speed: u8,
+        fallback: bool,
+        options_js: Option<Object>,
+    ) -> Result<(), JsValue> {
+        let mut options = draco_gltf::CompressionOptions::default();
+        options.encoding_speed = encoding_speed;
+        options.decoding_speed = decoding_speed;
+        options.mode = if fallback {
+            draco_gltf::CompressionMode::Fallback
+        } else {
+            draco_gltf::CompressionMode::DracoOnly
+        };
+        apply_compression_options(&mut options, options_js, false)?;
+        self.inner.encoding = GeometryEncoding::Draco(options);
+        Ok(())
     }
 }
 

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1071,9 +1071,12 @@ test('a KHR_gaussian_splatting glTF reads as the same splats as the PLY it came 
 
   expect(fromGltf.shDegree).toBe(3);
   expect(fromGltf.colorSpace).toBe('srgb');
-  // The node's half turn is the PLY reader's own, so every field agrees --
-  // to float32 rounding of a quaternion renormalized on the way in, and
-  // nothing else.
+  // The glTF quaternion is local. Apply the node's half turn about X to
+  // compare it with the orientation already upright in the PLY cloud.
+  for (let at = 0; at < fromGltf.rotations.length; at += 4) {
+    const [w, x, y, z] = fromGltf.rotations.slice(at, at + 4);
+    fromGltf.rotations.splice(at, 4, -x, w, -z, y);
+  }
   for (const field of ['positions', 'scales', 'rotations', 'alphas', 'dc', 'sh', 'shFrame'] as const) {
     const worst = fromPly[field].reduce((max, value, index) =>
       Math.max(max, Math.abs(value - fromGltf[field][index])), 0);
@@ -1081,6 +1084,33 @@ test('a KHR_gaussian_splatting glTF reads as the same splats as the PLY it came 
     expect(worst, field).toBeLessThan(1e-6);
   }
 });
+
+type SplatFile = string | { name: string; mimeType: string; buffer: Buffer };
+
+async function splatPixels(page: Page, file: SplatFile, azimuth: number, count = 64) {
+  const input = typeof file === 'string'
+    ? { name: `splat-${azimuth.toFixed(3)}.gltf`, mimeType: 'model/gltf+json', buffer: Buffer.from(file) }
+    : file;
+  await page.locator('#file-input').setInputFiles(input);
+  await expect.poll(async () => (await loadedSplatCloud(page))?.count ?? 0).toBe(count);
+  return page.evaluate((azimuth) => new Promise<number[]>((resolve) => {
+    requestAnimationFrame(async () => {
+      const { state } = await import('/app/state.js' as string);
+      const viewer = state.viewer;
+      viewer.showGrid = false;
+      viewer.autoRotate = false;
+      viewer.camera.target.set([0, 0, 0]);
+      viewer.camera.distance = 14;
+      viewer.camera.azimuth = azimuth;
+      viewer.camera.elevation = 0.3;
+      viewer._render();
+      const { gl } = viewer;
+      const pixels = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
+      gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      resolve(Array.from(pixels));
+    });
+  }), azimuth);
+}
 
 test('a splat node rotated by a quarter turn draws what a camera turned by it sees', async ({ page }) => {
   await page.goto('/index.html');
@@ -1098,33 +1128,10 @@ test('a splat node rotated by a quarter turn draws what a camera turned by it se
   // moves a channel by up to 47 and ten thousand channels by more than 8.
   const s = Math.SQRT1_2;
   const quarterAboutY = [0, s, 0, s];
-  const shoot = async (gltf: string, azimuth: number) => {
-    await page.locator('#file-input').setInputFiles({
-      name: `splat-${azimuth.toFixed(3)}.gltf`, mimeType: 'model/gltf+json', buffer: Buffer.from(gltf),
-    });
-    await expect.poll(async () => (await loadedSplatCloud(page))?.count ?? 0).toBe(64);
-    return page.evaluate((azimuth) => new Promise<number[]>((resolve) => {
-      requestAnimationFrame(async () => {
-        const { state } = await import('/app/state.js' as string);
-        const viewer = state.viewer;
-        viewer.showGrid = false;
-        viewer.autoRotate = false;
-        viewer.camera.target.set([0, 0, 0]);
-        viewer.camera.distance = 14;
-        viewer.camera.azimuth = azimuth;
-        viewer.camera.elevation = 0.3;
-        viewer._render();
-        const { gl } = viewer;
-        const pixels = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
-        gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-        resolve(Array.from(pixels));
-      });
-    }), azimuth);
-  };
 
   const azimuth = 0.7;
-  const plain = await shoot(tinySplatGltf(64, [0, 0, 0, 1]), azimuth);
-  const turned = await shoot(tinySplatGltf(64, quarterAboutY), azimuth + Math.PI / 2);
+  const plain = await splatPixels(page, tinySplatGltf(64, [0, 0, 0, 1]), azimuth);
+  const turned = await splatPixels(page, tinySplatGltf(64, quarterAboutY), azimuth + Math.PI / 2);
 
   // A frame with nothing in it would match anything.
   const drawn = plain.filter((value, index) => index % 4 !== 3 && value > 16).length;
@@ -1139,6 +1146,236 @@ test('a splat node rotated by a quarter turn draws what a camera turned by it se
   // moves a channel by up to 6 where they overlap. The transposed frame moves
   // one by 47.
   expect(worst).toBeLessThanOrEqual(8);
+});
+
+test('splat instance lighting is independent of node enumeration', async ({ page }) => {
+  // This test reads back four full WebGL frames. Keep SwiftShader's drawing
+  // buffer small so the pixel comparisons fit comfortably inside the test
+  // timeout on slower CI runners.
+  await page.setViewportSize({ width: 512, height: 384 });
+  await page.goto('/index.html');
+  await waitForConverterReady(page);
+  const scene = JSON.parse(tinySplatGltf(64, [0, 0, 1, 0]));
+  // The second instance lies outside the camera frustum. Swapping the two
+  // nodes leaves both world transforms and every visible splat unchanged.
+  scene.nodes.push({ mesh: 0, translation: [100, 0, 0] });
+  scene.scenes[0].nodes.push(1);
+  const first = await splatPixels(page, JSON.stringify(scene), 0.7, 128);
+  scene.nodes.reverse();
+  // A reload must complete even though both scenes have the same count.
+  await splatPixels(page, tinySplatGltf(64), 0.7);
+  const second = await splatPixels(page, JSON.stringify(scene), 0.7, 128);
+  const changed = first.filter((v, i) => i % 4 !== 3 && v !== second[i]).length;
+  // Control for culling, depth sorting and page reloads with the same frames.
+  scene.nodes[0].rotation = scene.nodes[1].rotation;
+  await splatPixels(page, tinySplatGltf(64), 0.7);
+  const controlA = await splatPixels(page, JSON.stringify(scene), 0.7, 128);
+  scene.nodes.reverse();
+  await splatPixels(page, tinySplatGltf(64), 0.7);
+  const controlB = await splatPixels(page, JSON.stringify(scene), 0.7, 128);
+  expect(controlA.every((v, i) => v === controlB[i])).toBe(true);
+  expect(changed).toBe(0);
+});
+
+test('a splat under non-uniform scale renders its full covariance', async ({ page }) => {
+  await page.goto('/index.html');
+  await waitForConverterReady(page);
+  const scene = JSON.parse(tinySplatGltf(1, [0, 0, 0, 1]));
+  const uri: string = scene.buffers[0].uri;
+  const bin = Buffer.from(uri.slice(uri.indexOf(',') + 1), 'base64');
+  delete scene.buffers[0].uri;
+  const attributes = scene.meshes[0].primitives[0].attributes;
+  const prefix = 'KHR_gaussian_splatting:';
+  const write = (semantic: string, values: number[]) => {
+    const { bufferView } = scene.accessors[attributes[semantic]];
+    const { byteOffset } = scene.bufferViews[bufferView];
+    values.forEach((value, index) => bin.writeFloatLE(value, byteOffset + index * 4));
+  };
+  const file = (name: string) => ({
+    name, mimeType: 'model/gltf-binary', buffer: glbOf(scene, bin),
+  });
+  write('POSITION', [0, 0, 0]);
+  scene.accessors[attributes.POSITION].min = scene.accessors[attributes.POSITION].max = [0, 0, 0];
+  write(prefix + 'OPACITY', [1]);
+  write(prefix + 'SH_DEGREE_0_COEF_0', [1, 0.5, 0]);
+  for (const semantic of Object.keys(attributes)) {
+    if (/SH_DEGREE_[123]/.test(semantic)) delete attributes[semantic];
+  }
+  write(prefix + 'SCALE', [0.9, 0.3, 0.3]);
+  write(prefix + 'ROTATION', [0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)]);
+  scene.nodes[0].scale = [2, 3, 1];
+  const transformed = await splatPixels(page, file('scaled-covariance.glb'), 0.7, 1);
+
+  // Diagonalize the analytic XY covariance [[20,24],[24,45]].
+  const separation = Math.hypot(20 - 45, 2 * 24);
+  const angle = Math.atan2(2 * 24, 20 - 45) / 2;
+  delete scene.nodes[0].scale;
+  write(prefix + 'SCALE', [Math.sqrt((65 + separation) / 2) * 0.3, Math.sqrt((65 - separation) / 2) * 0.3, 0.3]);
+  write(prefix + 'ROTATION', [0, 0, Math.sin(angle / 2), Math.cos(angle / 2)]);
+  await splatPixels(page, tinySplatGltf(16), 0.7, 16);
+  const baked = await splatPixels(page, file('baked-covariance.glb'), 0.7, 1);
+  expect(baked.filter((v, i) => i % 4 === 0 && v > 64).length).toBeGreaterThan(100);
+  // Allow one output code value for rounding across the Float32 and 8-bit boundaries.
+  expect(transformed.reduce((worst, v, i) => Math.max(worst, Math.abs(v - baked[i])), 0)).toBeLessThanOrEqual(1);
+});
+
+/** Assembled GLB bytes: JSON chunk padded to four, BIN chunk zero-padded. */
+function glbOf(json: object, bin: Buffer): Buffer {
+  const jsonChunk = Buffer.from(JSON.stringify(json));
+  const padded = Buffer.concat([jsonChunk, Buffer.alloc((4 - (jsonChunk.length % 4)) % 4, 0x20)]);
+  // The chunk header states the padded length; the buffer's own byteLength
+  // stays logical, so trailing pad bytes belong to no bufferView.
+  const binPadded = Buffer.concat([bin, Buffer.alloc((4 - (bin.length % 4)) % 4)]);
+  const header = Buffer.alloc(12);
+  header.write('glTF');
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(12 + 8 + padded.length + 8 + binPadded.length, 8);
+  const jsonHeader = Buffer.alloc(8);
+  jsonHeader.writeUInt32LE(padded.length, 0);
+  jsonHeader.write('JSON', 4);
+  const binHeader = Buffer.alloc(8);
+  binHeader.writeUInt32LE(binPadded.length, 0);
+  binHeader.write('BIN\0', 4);
+  return Buffer.concat([header, jsonHeader, padded, binHeader, binPadded]);
+}
+
+const mixedSplatPath = path.join(repoRoot, 'proposals/gaussian-splatting-draco/mixed.glb');
+
+/** The same mixed scene with ordinary interleaved accessors for splats. */
+function sourceMixedSplatFile(): SplatFile {
+  const file = readFileSync(mixedSplatPath);
+  const end = 20 + file.readUInt32LE(12);
+  const doc = JSON.parse(file.subarray(20, end).toString('utf8'));
+  const prim = doc.meshes[1].primitives[0];
+  const base = 'KHR_gaussian_splatting';
+  const child = 'TEST_gaussian_splatting_compression_draco';
+  const view = prim.extensions[base].extensions[child].bufferView;
+  const offset = doc.bufferViews[view].byteOffset;
+  const meshBytes = file.subarray(end + 8, end + 8 + offset);
+  const { doc: source, bin: splats } = sourceSplatDoc();
+  const bytes = Buffer.concat([meshBytes, splats]);
+  const sourceAttributes = source.meshes[0].primitives[0].attributes;
+  doc.bufferViews[view] = { ...source.bufferViews[0], byteOffset: offset };
+  for (const [semantic, index] of Object.entries<number>(prim.attributes)) {
+    doc.accessors[index] = { ...source.accessors[sourceAttributes[semantic]], bufferView: view };
+  }
+  doc.extensionsUsed = doc.extensionsUsed.filter((name: string) => name !== child);
+  doc.extensionsRequired = doc.extensionsRequired.filter((name: string) => name !== child);
+  delete prim.extensions[base].extensions;
+  doc.buffers[0].byteLength = bytes.length;
+  return { name: 'mixed-source.glb', mimeType: 'model/gltf-binary', buffer: glbOf(doc, bytes) };
+}
+
+/**
+ * `tiny-splat.gltf` as a GLB, preserving the source's interleaved layout.
+ */
+function sourceSplatDoc() {
+  const doc = JSON.parse(
+    readFileSync(path.join(repoRoot, 'testdata/GaussianSplats/tiny-splat.gltf'), 'utf8'),
+  );
+  const bin = readFileSync(path.join(repoRoot, 'testdata/GaussianSplats/tiny-splat.bin'));
+  doc.buffers = [{ byteLength: bin.length }];
+  return { doc, bin };
+}
+
+/** Two overlapping copies, encoded as nodes or EXT_mesh_gpu_instancing. */
+function instancedSplatsFile(instanced: boolean): SplatFile {
+  const { doc, bin } = sourceSplatDoc();
+  const translations = [[0.25, 0, 0.125], [-0.25, 0, -0.125]];
+  const rotations = [[0, 0, 0, 1], [0, 0, 1, 0]];
+  doc.nodes.push({ children: instanced ? [0] : [0, 2], translation: [0, 0.25, 0] });
+  doc.scenes[0].nodes = [1];
+  if (!instanced) {
+    Object.assign(doc.nodes[0], { translation: translations[0], rotation: rotations[0] });
+    doc.nodes.push({ mesh: 0, translation: translations[1], rotation: rotations[1] });
+    return { name: 'splat-nodes.glb', mimeType: 'model/gltf-binary', buffer: glbOf(doc, bin) };
+  }
+  const instances = Buffer.concat([
+    Buffer.from(new Float32Array(translations.flat()).buffer),
+    Buffer.from(new Int8Array(rotations.flat().map((value) => 127 * value)).buffer),
+  ]);
+  doc.bufferViews.push(
+    { buffer: 0, byteOffset: bin.length, byteLength: 24 },
+    { buffer: 0, byteOffset: bin.length + 24, byteLength: 8 },
+  );
+  doc.accessors.push(
+    {
+      bufferView: doc.bufferViews.length - 2, componentType: 5126, count: 2,
+      type: 'VEC3', min: translations[1], max: translations[0],
+    },
+    { bufferView: doc.bufferViews.length - 1, componentType: 5120, normalized: true, count: 2, type: 'VEC4' },
+  );
+  doc.nodes[0].extensions = {
+    EXT_mesh_gpu_instancing: {
+      attributes: { TRANSLATION: doc.accessors.length - 2, ROTATION: doc.accessors.length - 1 },
+    },
+  };
+  doc.extensionsUsed = [...(doc.extensionsUsed ?? []), 'EXT_mesh_gpu_instancing'];
+  doc.extensionsRequired = [...(doc.extensionsRequired ?? []), 'EXT_mesh_gpu_instancing'];
+  doc.buffers = [{ byteLength: bin.length + instances.length }];
+  return {
+    name: 'splat-instanced.glb', mimeType: 'model/gltf-binary', buffer: glbOf(doc, Buffer.concat([bin, instances])),
+  };
+}
+
+test('a draco-compressed splat primitive renders exactly what the source splats render', async ({ page }) => {
+  await page.goto('/index.html');
+  await waitForConverterReady(page);
+  const azimuth = 0.7;
+  // The rendered compressed path: the exporter's stream decoded by the reader
+  // and drawn, against the same float32 values carried as plain accessors.
+  // Lossless decode means the frames match byte for byte.
+  const compressed = await splatPixels(page, {
+    name: 'mixed.glb', mimeType: 'model/gltf-binary', buffer: readFileSync(mixedSplatPath),
+  }, azimuth, 128);
+  const drawn = compressed.filter((value, index) => index % 4 !== 3 && value > 16).length;
+  expect(drawn).toBeGreaterThan(compressed.length / 50);
+  // The cloud the decoded stream produced, captured before the second load
+  // replaces it.
+  const compressedCloud = await loadedSplatCloud(page);
+  // A different count makes the next poll wait for the reload; two 64-splat
+  // files back to back would race on the stale count.
+  await splatPixels(page, tinySplatGltf(16), azimuth, 16);
+  const plain = await splatPixels(page, sourceMixedSplatFile(), azimuth, 128);
+  // Clouds first, field by field: a compact diff says whether the reader
+  // path or the render path diverges. Pixel arrays are the last word, and
+  // their diff is far too large to be the first thing a failure prints.
+  const sourceCloud = await loadedSplatCloud(page);
+  for (const field of [
+    'count', 'shDegree', 'colorSpace', 'positions', 'scales', 'rotations', 'alphas', 'dc', 'sh', 'shFrame',
+  ] as const) {
+    expect(compressedCloud![field], field).toEqual(sourceCloud![field]);
+  }
+  expect(compressed).toEqual(plain);
+});
+
+test('a mixed splat asset with an unknown required extension is rejected', async ({ page }) => {
+  await page.goto('/index.html');
+  await waitForConverterReady(page);
+  const mixed = readFileSync(mixedSplatPath);
+  const end = 20 + mixed.readUInt32LE(12);
+  const document = JSON.parse(mixed.subarray(20, end).toString('utf8'));
+  document.extensionsUsed.push('TEST_unknown_splat_extension');
+  document.extensionsRequired.push('TEST_unknown_splat_extension');
+  await page.locator('#file-input').setInputFiles({
+    name: 'mixed-unknown.glb',
+    mimeType: 'model/gltf-binary',
+    buffer: glbOf(document, mixed.subarray(end + 8)),
+  });
+  await expect(page.locator('#console')).toContainText('TEST_unknown_splat_extension');
+  expect((await loadedSplatCloud(page))?.count ?? 0).toBe(0);
+});
+
+test('a gpu-instanced splat node draws the same overlapping copies as separate nodes', async ({ page }) => {
+  await page.goto('/index.html');
+  await waitForConverterReady(page);
+  const azimuth = 0.7;
+  const instanced = await splatPixels(page, instancedSplatsFile(true), azimuth, 128);
+  await expect(page.locator('#console')).not.toContainText('one copy is');
+  await splatPixels(page, tinySplatGltf(16), azimuth, 16);
+  const plain = await splatPixels(page, instancedSplatsFile(false), azimuth, 128);
+  expect(plain.filter((value, index) => index % 4 !== 3 && value > 64).length).toBeGreaterThan(100);
+  expect(instanced).toEqual(plain);
 });
 
 test('converter resolves glTF companions and reports decoded geometry', async ({ page }) => {
@@ -2173,6 +2410,48 @@ test('a flattened export keeps each node where the scene put it', async ({ page 
 });
 
 /**
+ * A PLY vertex list with no faces is a point cloud, not an empty mesh.
+ *
+ * The mesh coder used to write only its header for this input, so exporting a
+ * scan to `.drc` succeeded but threw all four points away. Read the downloaded
+ * stream back through the app and check the point cloud survived.
+ */
+test('an ordinary point cloud survives a .drc export', async ({ page }) => {
+  await page.goto('/index.html');
+  await waitForConverterReady(page);
+  await page.locator('#file-input').setInputFiles({
+    name: 'point-cloud.ply',
+    mimeType: 'application/octet-stream',
+    buffer: await readFile(path.join(repoRoot, 'testdata', 'point_cloud_test_pos.ply')),
+  });
+  await expect(page.locator('#console')).toContainText('Successfully parsed point-cloud.ply');
+  await expect(page.locator('#console')).toContainText('Preview ready');
+
+  const geometry = () => page.evaluate(async () => {
+    const { state } = await import('/app/state.js' as string);
+    const mesh = state.currentMeshData?.meshes?.[0];
+    return {
+      points: (mesh?.positions?.length ?? 0) / 3,
+      indices: mesh?.indices?.length ?? 0,
+    };
+  });
+  await expect.poll(geometry).toEqual({ points: 4, indices: 0 });
+
+  await page.locator('[data-choice-for="export-format"] [data-value="drc"]').click();
+  const downloadPromise = page.waitForEvent('download');
+  await page.locator('#export-btn').click();
+  const payload = await readFile((await (await downloadPromise).path())!);
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'point-cloud.drc',
+    mimeType: 'application/octet-stream',
+    buffer: payload,
+  });
+  await expect(page.locator('#console')).toContainText('Successfully parsed point-cloud.drc');
+  await expect.poll(geometry).toEqual({ points: 4, indices: 0 });
+});
+
+/**
  * `.drc` in, `.drc` out, twice: every channel has to make the whole loop.
  *
  * Import and export are separate code paths that meet only here, and a channel
@@ -2480,7 +2759,9 @@ test('a flat source exports to GLB with its attributes and materials', async ({ 
     path.join(repoRoot, 'testdata', 'mat_test.obj'),
     path.join(repoRoot, 'testdata', 'mat_test.mtl'),
   ]);
-  await expect(page.locator('#console')).toContainText('Preview ready');
+  // The console keeps the first load's 'Preview ready', so only the file's own
+  // line says this one has been read before the export is asked for.
+  await expect(page.locator('#console')).toContainText('Successfully parsed mat_test.obj');
   const fromObj = manifest(await exportGlb());
   expect(fromObj.materials.length).toBeGreaterThan(0);
   // mat14's diffuse, straight out of the library, as an opaque base colour.
@@ -2766,7 +3047,7 @@ test('an FBX previews with the texture coordinates it exports', async ({ page })
     mimeType: 'application/octet-stream',
     buffer: await readFile((await (await download).path())!),
   });
-  await expect(page.locator('#console')).toContainText('Preview ready');
+  await expect(page.locator('#console')).toHaveText(/Successfully parsed uvs\.fbx[\s\S]*Preview ready/);
 
   const uvs = await page.evaluate(async () => {
     const { state } = await import('/app/state.js' as string);
@@ -5211,4 +5492,57 @@ test('a folder chosen with the button opens the same way a dropped one does', as
   // One model in the folder, so nothing to choose between and no picker.
   expect(observed.pickerShown).toBe(false);
   expect(observed.selected).toBeGreaterThan(observed.resources.length);
+});
+
+test('converter parses files in a background Web Worker rather than on the main thread', async ({ page }) => {
+  await page.addInitScript(() => {
+    const spawned: string[] = [];
+    const NativeWorker = window.Worker;
+    (window as unknown as { __spawnedWorkers: string[] }).__spawnedWorkers = spawned;
+    window.Worker = new Proxy(NativeWorker, {
+      construct(target, args, newTarget) {
+        spawned.push(String(args[0]));
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+  });
+
+  await page.goto('/index.html');
+  await waitForConverterReady(page);
+
+  const workerScriptRequests: string[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('.js')) {
+      workerScriptRequests.push(`${url.pathname}${url.search}`);
+    }
+  });
+
+  const drcBytes = await readFile(path.join(repoRoot, 'testdata', 'car.drc'));
+  await page.locator('#file-input').setInputFiles({
+    name: 'car.drc',
+    mimeType: 'application/octet-stream',
+    buffer: drcBytes,
+  });
+
+  await expect(page.locator('#console')).toContainText('Successfully parsed car.drc');
+  await expect(page.locator('#console')).toContainText('Preview ready');
+
+  const workerUrls = await page.evaluate(
+    () => (window as unknown as { __spawnedWorkers: string[] }).__spawnedWorkers,
+  );
+  expect(workerUrls.some((url) => url.includes('parse-worker.js?v='))).toBe(true);
+  // Every JS request triggered by the worker must be versioned: because module
+  // workers ignore the page's import map, parse-worker.js must be bundled with
+  // no unversioned relative imports like parse-tasks.js.
+  expect(workerScriptRequests.some((url) => url.startsWith('/app/parse-worker.js?v='))).toBe(true);
+  expect(workerScriptRequests.filter((url) => !url.includes('?v='))).toEqual([]);
+
+  // Source bytes transferred to the worker must be transferred back so export
+  // and state inspection still hold the full file.
+  const sourceLength = await page.evaluate(async () => {
+    const { state } = await import('/app/state.js' as string);
+    return state.currentSourceData?.byteLength ?? 0;
+  });
+  expect(sourceLength).toBe(drcBytes.length);
 });

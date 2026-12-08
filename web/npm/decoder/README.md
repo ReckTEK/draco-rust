@@ -40,6 +40,28 @@ triangle corners, which is empty for a point cloud. `normals` and `uvs` are
 such attribute. Attributes the stream carries beyond those are in
 `meshes[0].extras`, and `result.warnings` says what was not interpreted.
 
+### Metadata
+
+A `.drc` can carry metadata: unnamed byte entries by key, nested blocks, a
+block for the whole geometry and one per attribute. Both `parse_drc_bytes` and
+`decode_draco` hand it back unchanged.
+
+```js
+const metadata = result.metadata;                    // the geometry's block, when it has one
+metadata.entries.sh_degree;                          // the raw bytes, as written
+metadata.strings.producer;                           // the same entry as text, when it is valid UTF-8
+metadata.subMetadata?.node;                          // a nested block, same shape again
+
+result.meshes[0].extras[0].metadata;                 // an attribute's own block
+result.attributes[2].metadata?.name;                 // what a generic is called, in `decode_draco`
+```
+
+An entry is whatever bytes the producer wrote -- the bitstream carries no type
+tag -- so `entries` holds them raw and `strings` holds the ones that are valid
+UTF-8 as text. Reading a typed entry back is a `DataView` over the raw array:
+`new DataView(entry.buffer, entry.byteOffset).getInt32(0, true)` for an `i32`,
+for instance.
+
 ### Attributes the way a loader asks for them
 
 `decode_draco` returns every attribute as a typed array, or the ones a loader
@@ -64,6 +86,25 @@ Without the second argument every attribute comes back in its own type. The
 index is a `Uint32Array`; a third argument `{ index: "auto" }` makes it a
 `Uint16Array` wherever the points number at most 65536, half the bytes.
 
+The same options object accepts output ceilings and point-cloud decoder
+threads:
+
+```js
+const result = decode_draco(bytes, requests, {
+  index: "auto",
+  max_points: 4_000_000, // point-cloud streams
+  max_faces: 8_000_000,
+  max_decoded_bytes: 256 * 1024 * 1024,
+});
+```
+
+Defaults are 256,000,000 points for point-cloud streams, 512,000,000 faces,
+and 2 GiB of decoded attribute bytes. The `threads` field is accepted for API
+parity, but these WebAssembly packages decode on one thread. These ceilings
+also work with `parse_drc_bytes`, `pool.decode`, and the three.js loader's
+`decode_options` constructor option. Pool settings such as `transfer`,
+`signal`, and `workers` remain separate.
+
 ### On workers
 
 Decoding runs on the calling thread. `createDecoderPool` runs it on workers
@@ -82,8 +123,8 @@ them. The stream is copied to the worker; `pool.decode(bytes, requests, {
 transfer: true })` hands over the buffer itself instead. The pool runs on Web
 Workers, on Node's worker threads (Node 20.16 and later), and from a CDN. With
 `workers: 0`, or where there are no workers, it decodes on the calling thread.
-`pool.decode` also takes `index`, as `decode_draco` does, and an `AbortSignal`
-as `signal`: aborting rejects the promise at once. A decode a worker has
+`pool.decode` also takes the decode options above and an `AbortSignal` as
+`signal`: aborting rejects the promise at once. A decode a worker has
 already started still runs to its end and its result is dropped; one not yet
 sent is never sent.
 A bundler that follows `new URL("./worker.js", import.meta.url)`, as Vite and
@@ -120,7 +161,7 @@ package's other entries do not need it.
 ### From a CDN, without a bundler
 
 ```js
-import init, { parse_drc_bytes } from "https://cdn.jsdelivr.net/npm/@draco-rust/decoder@0.3/mesh/index.js";
+import init, { parse_drc_bytes } from "https://cdn.jsdelivr.net/npm/@draco-rust/decoder@0.4/mesh/index.js";
 await init(); // finds index_bg.wasm next to the script
 ```
 

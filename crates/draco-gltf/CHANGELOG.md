@@ -9,6 +9,121 @@ the crate follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.1](https://github.com/Filyus/draco-rust/compare/draco-gltf-v0.11.0...draco-gltf-v0.11.1) - 2026-11-26
+
+### API
+
+- **Opt-in Float32 rotation quantization for Gaussian splats.**
+  `GaussianSplatQuantization` adds `rotation_bits: Option<u8>` (1..=30).
+  `None` (the default) continues to store Float32 `KHR_gaussian_splatting:ROTATION`
+  without quantization; setting `rotation_bits` quantizes it and allows explicit
+  KD-tree encoding on that cloud.
+
+### glTF
+
+- **Default Gaussian splat `POINTS` to sequential encoding.** In auto mode
+  (`encoding_method == 0`), `POINTS` primitives carrying
+  `KHR_gaussian_splatting:*` attributes now choose the sequential point-cloud
+  coder instead of letting KD-tree inflate multi-attribute splat payloads when
+  all attributes are integer or quantized. Explicit KD-tree (`encoding_method == 2`)
+  remains available when all attributes are compatible.
+
+## [0.11.0](https://github.com/Filyus/draco-rust/compare/draco-gltf-v0.10.0...draco-gltf-v0.11.0) - 2026-11-25
+
+### API
+
+- Gaussian splat quantization now has independent controls for Float32 scale,
+  opacity, and spherical harmonics (SH), with SH rules configurable by degree
+  or coefficient. Explicit grids are supported, including a centered grid that
+  preserves exact zero. Rotation quaternions and integer splat attributes
+  retain their input precision. With Float32 rotation, automatic encoding uses
+  the sequential method and an explicit KD-tree request is rejected.
+  Point-cloud compression remains opt-in via `allow_points`.
+
+### Fixes
+
+- Quantized Float32 opacity uses the observed range for values within `[0, 1]`
+  when rounding keeps the decoded maximum in range, preserving distinctions in
+  narrow ranges. If values fall outside `[0, 1]` or rounding would decode
+  opacity above 1, encoding uses a fixed `[0, 1]` grid.
+- SH coefficient names must use a single ASCII digit for each placeholder in
+  `SH_DEGREE_<l>_COEF_<n>`, with degree 0–3 and coefficient index 0–2×degree. A
+  malformed name such as `SH_DEGREE_01_COEF_00` is rejected instead of aliasing
+  `SH_DEGREE_1_COEF_0`.
+
+## [0.10.0](https://github.com/Filyus/draco-rust/compare/draco-gltf-v0.9.0...draco-gltf-v0.10.0) - 2026-11-25
+
+### API
+
+- **Breaking: Construct `CompressionOptions` from its default.** The struct
+  is now `#[non_exhaustive]` and adds `position_quantization_grid`, so callers
+  outside the crate can no longer use struct literals, including those with
+  `..Default::default()`. Set fields after `CompressionOptions::default()`.
+  Use `PositionQuantizationGrid` with `QuantizationBits::position` when
+  separately encoded primitives need a shared POSITION grid.
+- **Preserve `KHR_animation_pointer` during Draco-only compression.** Targets
+  to stable document properties are retained; pointers into `/accessors`,
+  `/bufferViews`, or `/buffers` are rejected because compression compacts
+  those collections. `AnimationPointerExtension` and `KHR_ANIMATION_POINTER`
+  are publicly re-exported for extension registries.
+
+## [0.9.0](https://github.com/Filyus/draco-rust/compare/draco-gltf-v0.8.1...draco-gltf-v0.9.0) - 2026-11-22
+
+### API
+
+- **Breaking:** `CompressionOptions` adds the public `allow_points` field;
+  callers constructing it with a struct literal must initialize the new field.
+  Enabling it compresses glTF `POINTS` primitives through Draco's point-cloud
+  encoder. Point ordering and prediction options are available; point-cloud
+  compression remains opt-in, and primitives with morph targets are not
+  supported on this path.
+- Read the `KHR_gaussian_splatting` attributes as generic Draco geometry
+  attributes, with the extension's component types and shapes validated.
+
+## [0.8.1](https://github.com/Filyus/draco-rust/compare/draco-gltf-v0.8.0...draco-gltf-v0.8.1) - 2026-11-18
+
+### Safety and Hardening
+
+- Reject meshopt triangle streams that read unwritten FIFO entries, malformed
+  codeaux tables, or unterminated index varints. Reject reserved vertex channel
+  modes and reserved channel bits in attribute streams.
+
+## [0.8.0](https://github.com/Filyus/draco-rust/compare/draco-gltf-v0.7.0...draco-gltf-v0.8.0) - 2026-11-11
+
+### API
+
+- **Breaking:** `Gltf21Draft` now follows the pinned specification's accessor
+  and attribute tables. Strict document validation and primitive reads and
+  writes reject proposed `i32`, `f16`, `f64`, `i64`, and `u64` storage
+  and non-consecutive core attribute indices. The data model still represents
+  these component codes and preserves their original JSON.
+- `PackedGeometry::new` checks structure and attribute dimensions.
+  `validate(profile)` additionally checks core formats, while `Import`
+  operations account for extensions declared by their document.
+- Add `DracoPrimitiveContract::with_mesh_quantization` for hosts supplying
+  their own document model, and `GeometryError::InvalidAttributeSemantic`
+  for malformed or non-consecutive attribute indices.
+
+### glTF
+
+- Fix rejection of normalized signed byte and short normals when
+  `KHR_mesh_quantization` is required. Ordinary and Draco primitive reads
+  and raw writes accept the extension's attribute formats. Fixes
+  [#3](https://github.com/Filyus/draco-rust/issues/3).
+- Raw writes align individual attribute elements and retain stored-value
+  `POSITION` bounds. `Import::from_geometry` declares
+  `KHR_mesh_quantization` when its geometry requires it.
+- Resolve GLB v3 buffer references to any plain chunk type, read buffer
+  prefixes shorter than their chunks, and skip unused encoded chunks.
+  Inspection exposes encoding metadata and payload loading checks it.
+  Write GLB v3 alignment padding outside chunk lengths.
+
+### Compatibility
+
+- Update the glTF 2.1 draft snapshot to `fab13e27`. Validation checks
+  indexed semantic syntax, asset versions and minimum versions, mesh shape
+  structure, and external-asset MIME types against this snapshot.
+
 ## [0.7.0](https://github.com/Filyus/draco-rust/compare/draco-gltf-v0.6.0...draco-gltf-v0.7.0) - 2026-10-10
 
 ### Added

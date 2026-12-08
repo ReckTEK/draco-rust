@@ -8,7 +8,7 @@ use draco_core::draco_types::DataType;
 use draco_core::mesh::Mesh;
 use thiserror::Error as ThisError;
 
-use crate::{ComponentType, ValidationProfile};
+use crate::{attribute_rules::Semantic, ComponentType, ValidationProfile};
 #[cfg(feature = "draco-decode")]
 use crate::{Error, Result};
 
@@ -111,6 +111,9 @@ pub enum GeometryError {
         /// Active validation profile.
         profile: ValidationProfile,
     },
+    /// A core indexed attribute has a malformed index or a missing predecessor.
+    #[error("invalid indexed attribute semantic {0:?}")]
+    InvalidAttributeSemantic(String),
     /// A floating-point POSITION value cannot be represented in JSON bounds.
     #[cfg(feature = "write")]
     #[error("POSITION contains a non-finite floating-point value")]
@@ -195,7 +198,7 @@ pub struct PackedAttribute {
     components: u8,
     component_type: ComponentType,
     normalized: bool,
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
     source_accessor: Option<usize>,
 }
 
@@ -375,11 +378,14 @@ impl PackedIndices {
 pub struct PackedGeometry {
     mode: PrimitiveMode,
     indices: Option<PackedIndices>,
-    attributes: Vec<PackedAttribute>,
+    pub(crate) attributes: Vec<PackedAttribute>,
 }
 
 impl PackedGeometry {
-    /// Creates and validates one materialized primitive.
+    /// Creates a primitive and checks its structure and attribute dimensions.
+    ///
+    /// Use `validate` for core profile rules. Import operations also account
+    /// for extensions declared by their document.
     pub fn new(
         mode: PrimitiveMode,
         attributes: Vec<PackedAttribute>,
@@ -390,7 +396,7 @@ impl PackedGeometry {
             indices,
             attributes,
         };
-        geometry.validate(ValidationProfile::Gltf21Draft)?;
+        geometry.validate_structure()?;
         Ok(geometry)
     }
 
@@ -414,14 +420,35 @@ impl PackedGeometry {
         self.indices.as_ref()
     }
 
-    /// Validates the geometry against a glTF profile.
+    /// Validates the geometry against a glTF profile's core attribute rules.
     pub fn validate(&self, profile: ValidationProfile) -> std::result::Result<(), GeometryError> {
+        self.validate_with_quantization(profile, false)
+    }
+
+    pub(crate) fn validate_with_quantization(
+        &self,
+        profile: ValidationProfile,
+        quantized: bool,
+    ) -> std::result::Result<(), GeometryError> {
+        self.validate_structure()?;
+        if let Some(name) = crate::attribute_rules::invalid_attribute_semantic(
+            self.attributes.iter().map(PackedAttribute::semantic),
+            profile,
+        ) {
+            return Err(GeometryError::InvalidAttributeSemantic(name.into()));
+        }
+        for attribute in &self.attributes {
+            validate_component_profile(attribute.component_type, profile)?;
+            validate_attribute_profile(attribute, profile, quantized)?;
+        }
+        Ok(())
+    }
+
+    fn validate_structure(&self) -> std::result::Result<(), GeometryError> {
         let mut semantics = BTreeSet::new();
         let mut vertex_count = None;
         for attribute in &self.attributes {
-            validate_component_profile(attribute.component_type, profile)?;
             validate_attribute_components(attribute)?;
-            validate_attribute_profile(attribute, profile)?;
             if !semantics.insert(attribute.semantic.as_str()) {
                 return Err(GeometryError::DuplicateSemantic(attribute.semantic.clone()));
             }
@@ -445,7 +472,6 @@ impl PackedGeometry {
             return Err(GeometryError::EmptyGeometry);
         }
         if let Some(indices) = &self.indices {
-            validate_component_profile(indices.component_type, profile)?;
             for index in index_values(indices) {
                 let index = index?;
                 if index >= vertex_count as u64 {
@@ -467,7 +493,7 @@ impl PackedGeometry {
 
     /// Builds packed geometry from a decoded Draco mesh.
     ///
-    /// Always tagged `TRIANGLES`, regardless of what mode the source
+    /// A mesh stream is tagged `TRIANGLES` regardless of what mode the source
     /// primitive declared: Draco's connectivity is an explicit triangle
     /// list by construction, with no way to reconstruct a strip or a fan
     /// from it, and `KHR_draco_mesh_compression` allows a compressed
@@ -477,13 +503,21 @@ impl PackedGeometry {
     /// Draco primitive for exactly this reason; trusting it here would tag
     /// an ordinary triangle list as a strip, which is wrong for any caller
     /// that takes `mode` at its word instead of also ignoring it.
+    ///
+    /// A point-cloud stream -- one with no faces at all, which is what a
+    /// compressed `POINTS` primitive carries -- is tagged `POINTS` and given
+    /// no indices, since a point cloud has none; any other declared mode
+    /// against such a stream fails element-count validation, as it should.
+    /// A stream with faces under a `POINTS` declaration is refused outright.
     #[cfg(feature = "draco-decode")]
-    pub(crate) fn from_draco_mesh(
+    pub(crate) fn from_draco_mesh_with_attributes(
         mesh: &Mesh,
         attributes: &[(String, u32)],
         normalized: &dyn Fn(&str) -> Option<bool>,
+        ordinary: Vec<PackedAttribute>,
+        mode: PrimitiveMode,
     ) -> Result<Self> {
-        let attributes = attributes
+        let mut attributes = attributes
             .iter()
             .map(|(semantic, unique_id)| {
                 let attribute = mesh.attribute_by_unique_id(*unique_id).ok_or_else(|| {
@@ -505,6 +539,18 @@ impl PackedGeometry {
                 .map_err(Error::Geometry)
             })
             .collect::<Result<Vec<_>>>()?;
+        attributes.extend(ordinary);
+        if mode == PrimitiveMode::Points {
+            if mesh.num_faces() != 0 {
+                return Err(Error::Geometry(GeometryError::UnsupportedDraco(format!(
+                    "a POINTS primitive decoded to {} faces",
+                    mesh.num_faces()
+                ))));
+            }
+            // A point cloud carries no indices, and `POINTS` validation asks
+            // for at least one point, which the attributes below supply.
+            return Self::new(PrimitiveMode::Points, attributes, None).map_err(Error::Geometry);
+        }
         let count = mesh
             .num_faces()
             .checked_mul(3)
@@ -536,33 +582,19 @@ fn validate_element_count(
 fn validate_attribute_components(
     attribute: &PackedAttribute,
 ) -> std::result::Result<(), GeometryError> {
-    let expected = if attribute.semantic == "POSITION" || attribute.semantic == "NORMAL" {
-        Some("3")
-    } else if attribute.semantic == "TANGENT"
-        || attribute.semantic.starts_with("JOINTS_")
-        || attribute.semantic.starts_with("WEIGHTS_")
-    {
-        Some("4")
-    } else if attribute.semantic.starts_with("TEXCOORD_") {
-        Some("2")
-    } else if attribute.semantic.starts_with("COLOR_") && !matches!(attribute.components, 3 | 4) {
-        Some("3 or 4")
-    } else {
-        None
-    };
-    if let Some(expected) = expected {
-        let valid = match expected {
-            "2" => attribute.components == 2,
-            "3" => attribute.components == 3,
-            "4" => attribute.components == 4,
-            "3 or 4" => matches!(attribute.components, 3 | 4),
-            _ => unreachable!("known component requirement"),
-        };
-        if !valid {
+    if let Some(semantic) = Semantic::from_name(&attribute.semantic) {
+        let components = semantic.components(false);
+        if !components.contains(&attribute.components) {
             return Err(GeometryError::AttributeComponents {
                 semantic: attribute.semantic.clone(),
                 actual: attribute.components,
-                expected,
+                expected: match components {
+                    [2] => "2",
+                    [3] => "3",
+                    [4] => "4",
+                    [3, 4] => "3 or 4",
+                    _ => unreachable!("known component requirement"),
+                },
             });
         }
     }
@@ -572,33 +604,25 @@ fn validate_attribute_components(
 fn validate_attribute_profile(
     attribute: &PackedAttribute,
     profile: ValidationProfile,
+    quantized: bool,
 ) -> std::result::Result<(), GeometryError> {
-    if profile != ValidationProfile::Gltf20 {
-        return Ok(());
-    }
-    let float = attribute.component_type == ComponentType::F32 && !attribute.normalized;
-    let normalized_unsigned = matches!(
-        attribute.component_type,
-        ComponentType::U8 | ComponentType::U16
-    ) && attribute.normalized;
-    let valid = if matches!(
-        attribute.semantic.as_str(),
-        "POSITION" | "NORMAL" | "TANGENT"
-    ) {
-        float
-    } else if attribute.semantic.starts_with("TEXCOORD_")
-        || attribute.semantic.starts_with("COLOR_")
-        || attribute.semantic.starts_with("WEIGHTS_")
-    {
-        float || normalized_unsigned
-    } else if attribute.semantic.starts_with("JOINTS_") {
-        matches!(
-            attribute.component_type,
-            ComponentType::U8 | ComponentType::U16
-        ) && !attribute.normalized
-    } else {
-        true
-    };
+    let valid = Semantic::from_name(&attribute.semantic).map_or_else(
+        || {
+            !attribute.normalized
+                || matches!(
+                    attribute.component_type,
+                    ComponentType::I8 | ComponentType::U8 | ComponentType::I16 | ComponentType::U16
+                )
+        },
+        |semantic| {
+            semantic.allows(
+                attribute.component_type,
+                attribute.normalized,
+                false,
+                quantized,
+            )
+        },
+    );
     if !valid {
         return Err(GeometryError::AttributeComponentType {
             semantic: attribute.semantic.clone(),
@@ -614,17 +638,7 @@ fn validate_component_profile(
     component_type: ComponentType,
     profile: ValidationProfile,
 ) -> std::result::Result<(), GeometryError> {
-    if profile == ValidationProfile::Gltf20
-        && !matches!(
-            component_type,
-            ComponentType::I8
-                | ComponentType::U8
-                | ComponentType::I16
-                | ComponentType::U16
-                | ComponentType::U32
-                | ComponentType::F32
-        )
-    {
+    if !crate::attribute_rules::core_component_type(component_type) {
         return Err(GeometryError::ComponentTypeProfile {
             component_type,
             profile,

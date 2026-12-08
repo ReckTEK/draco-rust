@@ -116,3 +116,120 @@ fn test_normal_octahedron_transform_decoding() {
     assert_eq!(out1, [1022, 1022], "Point 1 should be (1022, 1022)");
     assert_eq!(out2, [1022, 511], "Point 2 should be (1022, 511)");
 }
+
+fn assert_octahedral_transform_data_position(
+    bytes: &[u8],
+    version: (u8, u8),
+    canonicalized: bool,
+    expected_position: usize,
+) {
+    use draco_core::decoder_buffer::DecoderBuffer;
+    use draco_core::prediction_scheme::PredictionSchemeDecodingTransform;
+    use draco_core::prediction_scheme_normal_octahedron_canonicalized_decoding_transform::PredictionSchemeNormalOctahedronCanonicalizedDecodingTransform;
+
+    let mut transform = PredictionSchemeNormalOctahedronCanonicalizedDecodingTransform::new();
+    transform.set_canonicalized(canonicalized);
+    let mut buffer = DecoderBuffer::new(bytes);
+    buffer.set_version(version.0, version.1);
+
+    transform
+        .decode_transform_data(&mut buffer)
+        .expect("octahedral transform data should decode");
+    assert_eq!(transform.max_quantized_value(), 1023);
+    assert_eq!(transform.quantization_bits(), 10);
+    assert_eq!(buffer.position(), expected_position);
+}
+
+fn octahedral_transform_data(center_value: Option<i32>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&1023i32.to_le_bytes());
+    if let Some(center_value) = center_value {
+        bytes.extend_from_slice(&center_value.to_le_bytes());
+    }
+    // Represents the next stream field. The transform parser must leave it unread.
+    bytes.extend_from_slice(&[0xA5, 0x5A, 0xC3, 0x3C]);
+    bytes
+}
+
+#[test]
+fn transform_2_in_version_22_leaves_the_following_field_unread() {
+    assert_octahedral_transform_data_position(&octahedral_transform_data(None), (2, 2), false, 4);
+}
+
+#[test]
+fn non_canonical_octahedral_prediction_before_version_22_reads_center() {
+    assert_octahedral_transform_data_position(
+        &octahedral_transform_data(Some(511)),
+        (2, 1),
+        false,
+        8,
+    );
+}
+
+#[test]
+fn canonicalized_octahedral_prediction_in_version_22_reads_center() {
+    assert_octahedral_transform_data_position(
+        &octahedral_transform_data(Some(511)),
+        (2, 2),
+        true,
+        8,
+    );
+}
+
+/// Encodes the transform data for one layout, checks its bytes, then reads it
+/// back with the decoder at the same version and checks nothing is left over.
+fn assert_octahedral_transform_data_round_trip(
+    encoder_version: (u8, u8),
+    decoder_version: (u8, u8),
+    canonicalized: bool,
+    expected: &[u8],
+) {
+    use draco_core::decoder_buffer::DecoderBuffer;
+    use draco_core::prediction_scheme::{
+        PredictionSchemeDecodingTransform, PredictionSchemeEncodingTransform,
+    };
+    use draco_core::prediction_scheme_normal_octahedron_canonicalized_decoding_transform::PredictionSchemeNormalOctahedronCanonicalizedDecodingTransform;
+    use draco_core::prediction_scheme_normal_octahedron_canonicalized_encoding_transform::PredictionSchemeNormalOctahedronCanonicalizedEncodingTransform;
+
+    let mut encoder = PredictionSchemeNormalOctahedronCanonicalizedEncodingTransform::new(1023);
+    encoder.set_canonicalized(canonicalized);
+    encoder.set_bitstream_version(encoder_version.0, encoder_version.1);
+    let mut bytes = Vec::new();
+    encoder
+        .encode_transform_data(&mut bytes)
+        .expect("octahedral transform data should encode");
+    assert_eq!(bytes, expected, "encoder version {encoder_version:?}");
+
+    let mut decoder = PredictionSchemeNormalOctahedronCanonicalizedDecodingTransform::new();
+    decoder.set_canonicalized(canonicalized);
+    let mut buffer = DecoderBuffer::new(&bytes);
+    buffer.set_version(decoder_version.0, decoder_version.1);
+    decoder
+        .decode_transform_data(&mut buffer)
+        .expect("encoded transform data should decode");
+    assert_eq!(decoder.max_quantized_value(), 1023);
+    assert_eq!(buffer.position(), bytes.len());
+}
+
+const MAX_ONLY: [u8; 4] = [0xFF, 0x03, 0x00, 0x00];
+const MAX_AND_CENTER: [u8; 8] = [0xFF, 0x03, 0x00, 0x00, 0xFF, 0x01, 0x00, 0x00];
+
+#[test]
+fn transform_2_encodes_without_center_from_version_22() {
+    assert_octahedral_transform_data_round_trip((2, 2), (2, 2), false, &MAX_ONLY);
+    // (0, 0) is the encoder options' "newest layout".
+    assert_octahedral_transform_data_round_trip((0, 0), (2, 2), false, &MAX_ONLY);
+}
+
+#[test]
+fn transform_2_encodes_center_before_version_22() {
+    assert_octahedral_transform_data_round_trip((1, 1), (1, 1), false, &MAX_AND_CENTER);
+    assert_octahedral_transform_data_round_trip((2, 1), (2, 1), false, &MAX_AND_CENTER);
+}
+
+#[test]
+fn transform_3_encodes_center_in_every_version() {
+    assert_octahedral_transform_data_round_trip((2, 2), (2, 2), true, &MAX_AND_CENTER);
+    assert_octahedral_transform_data_round_trip((0, 0), (2, 2), true, &MAX_AND_CENTER);
+    assert_octahedral_transform_data_round_trip((1, 1), (1, 1), true, &MAX_AND_CENTER);
+}

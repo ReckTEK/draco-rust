@@ -20,6 +20,13 @@ use thiserror::Error;
 
 #[cfg(feature = "geometry")]
 mod accessor;
+#[cfg(all(
+    feature = "document",
+    any(feature = "geometry", feature = "strict-validation")
+))]
+mod attribute_rules;
+#[cfg(any(feature = "write", feature = "draco-point-cloud-decode"))]
+mod byte_reader;
 #[cfg(feature = "draco-encode")]
 mod compression;
 /// Lossless document model and typed views for glTF scenes.
@@ -27,7 +34,10 @@ pub mod document;
 #[cfg(feature = "geometry")]
 pub use accessor::{AccessorData, DocumentAccessorSource};
 #[cfg(feature = "draco-encode")]
-pub use compression::{CompressionMode, CompressionOptions, CompressionReport, QuantizationBits};
+pub use compression::{
+    CompressionMode, CompressionOptions, CompressionReport, GaussianSplatQuantization,
+    PositionQuantizationGrid, QuantizationBits, ShCoefficientQuantization, ShQuantization,
+};
 mod json;
 pub use document::{
     Accessor, AccessorIndex, Animation, AnimationIndex, BoundingVolume, Buffer, BufferIndex,
@@ -57,12 +67,14 @@ pub use json::{JsonArray, JsonIndex, JsonItems, JsonMembers, JsonObject, JsonRef
 pub use writer::{GeometryEncoding, GeometryWriteOptions, GeometryWriteReport, PreserveReason};
 /// Extension contracts and resource storage used by document transforms.
 pub mod extensions;
+#[cfg(feature = "draco-point-cloud-decode")]
+mod splat_draco;
 pub use extensions::{
-    BinaryFreeExtension, DracoExtension, ExtensionHandler, ExtensionRegistry,
-    ExtensionValidationContext, MeshGpuInstancingExtension, ResourceStore,
+    AnimationPointerExtension, BinaryFreeExtension, DracoExtension, ExtensionHandler,
+    ExtensionRegistry, ExtensionValidationContext, MeshGpuInstancingExtension, ResourceStore,
     StructuralMetadataExtension, BINARY_FREE_EXTENSIONS, EXT_MESHOPT_COMPRESSION,
-    EXT_MESH_GPU_INSTANCING, EXT_STRUCTURAL_METADATA, KHR_DRACO_MESH_COMPRESSION,
-    KHR_MESHOPT_COMPRESSION,
+    EXT_MESH_GPU_INSTANCING, EXT_STRUCTURAL_METADATA, KHR_ANIMATION_POINTER,
+    KHR_DRACO_MESH_COMPRESSION, KHR_MESHOPT_COMPRESSION,
 };
 mod import;
 #[cfg(not(target_arch = "wasm32"))]
